@@ -16,17 +16,13 @@
 //!
 //! # Constant-time properties
 //!
-//! - **Scalar arithmetic** (`add`, `sub`, `mul`, `neg`, `invert`) is constant-time in the scalar
-//!   values (relying on fixed 4-word `BIGNUM` widths; see below).
-//! - **Point arithmetic is NOT constant-time** and is unsuitable for secret-dependent points (use
-//!   the `rustcrypto` backend instead):
-//!   1. *Serialization round-trip*: `BsslPoint` stores a 33-byte compressed encoding (due to the
-//!      `Copy` bound on `AthmBackend::Point`). Every operation decompresses and re-serializes, and
-//!      Rust-level identity branches in `from_bytes` / `raw_to_bytes33` skip `EC_POINT_oct2point`
-//!      and `EC_POINT_point2oct`, leaking whether inputs or outputs are the identity.
-//!   2. *`EC_POINT_add` branches*: P-256 `EC_POINT_add` branches on `P == Q` (and on `P == -Q` on
-//!      x86-64). `EC_POINT_mul` (constant-time 5-bit windowed scalar multiplication) is
-//!      branch-free.
+//! - **Scalar arithmetic** is constant-time (relies on fixed 4-word `BIGNUM` widths).
+//! - **Point arithmetic** on the owned `EC_POINT`s is constant-time, except that
+//!   `EC_POINT_add` (and so `Sub`) branches on `P == Q`, and on x86-64 also
+//!   short-circuits `P + (-P)` (~1.7x faster). Don't add secret points that may be
+//!   equal or inverse.
+//! - **Encoding, decoding and `hash_to_scalar`** are not constant-time; use them only on
+//!   public data.
 
 use super::AthmBackend;
 use core::ptr::{null, null_mut, NonNull};
@@ -41,6 +37,8 @@ pub const POINT_SIZE: usize = 33; // Compressed P-256 point
 // ---------------------------------------------------------------------------
 
 /// Owns a `BIGNUM` through `NonNull` and frees it on drop via `BN_free`.
+// Safety invariant: `.0` is a non-null, properly aligned, live, initialized, exclusively owned
+// `BIGNUM` allocated by `BN_new` and not yet freed.
 struct BnWrapper(NonNull<bssl_sys::BIGNUM>);
 
 impl BnWrapper {
@@ -57,7 +55,7 @@ impl BnWrapper {
     /// so `SCALAR_SIZE` (32) bytes always yield a 4-word BIGNUM on 64-bit platforms (required by
     /// `bn_mod_mul_mont` and `raw_to_bytes32`).
     fn from_bytes(bytes: &[u8]) -> Self {
-        let bn = Self::new();
+        let mut bn = Self::new();
         // SAFETY: bn is a valid BIGNUM pointer. bytes.as_ptr() and bytes.len()
         // are valid parameters for the input buffer.
         let r = unsafe { bssl_sys::BN_bin2bn(bytes.as_ptr(), bytes.len(), bn.as_mut_ptr()) };
@@ -87,7 +85,7 @@ impl BnWrapper {
         self.0.as_ptr()
     }
 
-    fn as_mut_ptr(&self) -> *mut bssl_sys::BIGNUM {
+    fn as_mut_ptr(&mut self) -> *mut bssl_sys::BIGNUM {
         self.0.as_ptr()
     }
 }
@@ -96,94 +94,6 @@ impl Drop for BnWrapper {
     fn drop(&mut self) {
         // SAFETY: self.0 was allocated by BN_new/BN_bin2bn and is a valid non-null pointer.
         unsafe { bssl_sys::BN_free(self.0.as_ptr()) };
-    }
-}
-
-/// Owns an `EC_POINT` through `NonNull` and frees it on drop via `EC_POINT_free`.
-struct EcPointWrapper(NonNull<bssl_sys::EC_POINT>);
-
-impl EcPointWrapper {
-    /// Allocate a new EC_POINT on the given group. Panics if allocation fails.
-    fn new(group: *const bssl_sys::EC_GROUP) -> Self {
-        // SAFETY: EC_POINT_new is safe to call with a valid group pointer.
-        let ptr = unsafe { bssl_sys::EC_POINT_new(group) };
-        Self(NonNull::new(ptr).expect("EC_POINT_new returned null"))
-    }
-
-    /// Deserialize compressed bytes into an `EC_POINT` (all-zeros represents the identity).
-    ///
-    /// Constant-time for valid non-identity points (P-256 `EC_POINT_oct2point` decompresses via
-    /// `ec_felem_sqrt_secret`), **but branches on the identity** (skipping `EC_POINT_oct2point`).
-    fn from_bytes(bytes: &[u8; 33]) -> Self {
-        let group = p256_group();
-        let pt = Self::new(group);
-        // All-zeros represents identity (point at infinity)
-        if bytes == &[0u8; 33] {
-            // SAFETY: group and pt are valid pointers.
-            let r = unsafe { bssl_sys::EC_POINT_set_to_infinity(group, pt.as_mut_ptr()) };
-            assert_eq!(r, 1);
-            return pt;
-        }
-        // SAFETY: group and pt are valid pointers, bytes points to a 33-byte buffer.
-        let r = unsafe {
-            bssl_sys::EC_POINT_oct2point(
-                group,
-                pt.as_mut_ptr(),
-                bytes.as_ptr(),
-                33,
-                /* ctx= */ null_mut(),
-            )
-        };
-        assert_eq!(r, 1, "EC_POINT_oct2point failed");
-        pt
-    }
-
-    /// Serialize this `EC_POINT` to 33-byte compressed form (all-zeros for the identity).
-    fn to_bytes33(&self) -> [u8; 33] {
-        Self::raw_to_bytes33(self.as_ptr())
-    }
-
-    /// Serialize an `EC_POINT` pointer to 33-byte compressed form.
-    ///
-    /// Constant-time for non-identity points (`EC_POINT_point2oct` uses a fixed addition-chain
-    /// inversion), but branches on `EC_POINT_is_at_infinity`.
-    fn raw_to_bytes33(pt: *const bssl_sys::EC_POINT) -> [u8; 33] {
-        let group = p256_group();
-        // Check if point is at infinity
-        // SAFETY: group and pt are valid pointers.
-        if unsafe { bssl_sys::EC_POINT_is_at_infinity(group, pt) } == 1 {
-            return [0u8; 33];
-        }
-        let mut buf = [0u8; 33];
-        // SAFETY: group and pt are valid, buf points to a 33-byte buffer.
-        let len = unsafe {
-            bssl_sys::EC_POINT_point2oct(
-                group,
-                pt,
-                bssl_sys::point_conversion_form_t::POINT_CONVERSION_COMPRESSED,
-                buf.as_mut_ptr(),
-                33,
-                /* ctx= */ null_mut(),
-            )
-        };
-        assert_eq!(len, 33);
-        buf
-    }
-
-    fn as_ptr(&self) -> *const bssl_sys::EC_POINT {
-        self.0.as_ptr()
-    }
-
-    fn as_mut_ptr(&self) -> *mut bssl_sys::EC_POINT {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for EcPointWrapper {
-    fn drop(&mut self) {
-        // SAFETY: self.0 was allocated by EC_POINT_new and is a valid non-null
-        // pointer.
-        unsafe { bssl_sys::EC_POINT_free(self.0.as_ptr()) };
     }
 }
 
@@ -198,7 +108,7 @@ impl BnCtxWrapper {
         Self(NonNull::new(ptr).expect("BN_CTX_new returned null"))
     }
 
-    fn as_mut_ptr(&self) -> *mut bssl_sys::BN_CTX {
+    fn as_mut_ptr(&mut self) -> *mut bssl_sys::BN_CTX {
         self.0.as_ptr()
     }
 }
@@ -245,8 +155,11 @@ impl Drop for BnMontCtxWrapper {
 // Low-level FFI helpers
 // ---------------------------------------------------------------------------
 
-/// Returns a pointer to the static P-256 EC_GROUP. Never freed.
+/// Returns a non-null, properly aligned pointer to BoringSSL's process-static immutable P-256
+/// `EC_GROUP`. Valid for the lifetime of the process and never freed.
 fn p256_group() -> *const bssl_sys::EC_GROUP {
+    // SAFETY: `EC_group_p256` has no preconditions and returns BoringSSL's built-in static P-256
+    // `EC_GROUP` pointer (asserted non-null below).
     let g = unsafe { bssl_sys::EC_group_p256() };
     assert!(!g.is_null());
     g
@@ -276,7 +189,7 @@ fn p256_order_minus_2() -> &'static [u8; SCALAR_SIZE] {
     use std::sync::OnceLock;
     static ORDER_M2: OnceLock<[u8; SCALAR_SIZE]> = OnceLock::new();
     ORDER_M2.get_or_init(|| {
-        let result = BnWrapper::new();
+        let mut result = BnWrapper::new();
         // SAFETY: result.as_mut_ptr() and p256_order() are valid BIGNUM pointers.
         let rc = unsafe { bssl_sys::BN_copy(result.as_mut_ptr(), p256_order()) };
         assert!(!rc.is_null());
@@ -307,7 +220,7 @@ unsafe fn bn_mod_op_quick(
 ) -> [u8; SCALAR_SIZE] {
     let bn_a = BnWrapper::from_bytes(a);
     let bn_b = BnWrapper::from_bytes(b);
-    let bn_r = BnWrapper::new();
+    let mut bn_r = BnWrapper::new();
 
     // SAFETY: bn_r, bn_a, bn_b, and p256_order() are all valid pointers. However, this still
     // assumes that `op` is safe to call on the arguments, which is why this function is unsafe.
@@ -325,13 +238,13 @@ unsafe fn bn_mod_op_quick(
 fn bn_mod_mul_mont(a: &[u8; SCALAR_SIZE], b: &[u8; SCALAR_SIZE]) -> [u8; SCALAR_SIZE] {
     let bn_a = BnWrapper::from_bytes(a);
     let bn_b = BnWrapper::from_bytes(b);
-    let mont_a = BnWrapper::new();
-    let bn_r = BnWrapper::new();
-    let ctx = BnCtxWrapper::new();
+    let mut mont_a = BnWrapper::new();
+    let mut bn_r = BnWrapper::new();
+    let mut ctx = BnCtxWrapper::new();
     let mont = p256_order_mont_ctx();
 
-    // Compute a * b = MulMont(ToMont(a), b). This saves two montgomery reductions compared to
-    // computing FromMont(MulMont(ToMont(a), ToMont(b))).
+    // Compute a * b = MulMont(ToMont(a), b). This saves two montgomery reductions compared to computing
+    // FromMont(MulMont(ToMont(a), ToMont(b))).
 
     // Convert a to Montgomery form.
     // SAFETY: All BIGNUM and MONT_CTX pointers are valid.
@@ -397,8 +310,8 @@ impl BsslScalar {
 
         let bn_a = BnWrapper::from_bytes(&safe_input.0);
         let bn_exp = BnWrapper::from_bytes(p256_order_minus_2());
-        let bn_r = BnWrapper::new();
-        let ctx = BnCtxWrapper::new();
+        let mut bn_r = BnWrapper::new();
+        let mut ctx = BnCtxWrapper::new();
         let mont = p256_order_mont_ctx();
 
         // Compute safe_input^{order-2} mod order.
@@ -502,23 +415,146 @@ impl ConstantTimeEq for BsslScalar {
 }
 
 // ---------------------------------------------------------------------------
-// BsslPoint – a 33-byte compressed P-256 point
+// BsslPoint – an owned BoringSSL EC_POINT on P-256
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Zeroize, PartialEq, Eq)]
-pub struct BsslPoint(pub [u8; 33]);
+/// Owns an `EC_POINT` on P-256 through `NonNull` and frees it on drop via `EC_POINT_free`.
+// Safety invariant: `.0` is a non-null, properly aligned, live, exclusively owned `EC_POINT`
+// allocated via `EC_POINT_new` on the process-static immutable P-256 `EC_GROUP` (`p256_group()`)
+// and not yet freed.
+pub struct BsslPoint(NonNull<bssl_sys::EC_POINT>);
+
+// SAFETY: By `BsslPoint`'s safety invariant, `self.0` is exclusively owned with no thread-local
+// affinity, and its associated P-256 `EC_GROUP` is process-static and immutable
+// (`EC_GROUP_dup`/`EC_GROUP_free` are no-ops on built-in static groups). Transferring ownership
+// across threads therefore cannot introduce data races.
+unsafe impl Send for BsslPoint {}
+
+// SAFETY: BoringSSL's `ec_point_st` stores only the process-static immutable `EC_GROUP` pointer
+// and plain Jacobian coordinate word arrays with no interior mutability. `as_mut_ptr` requires
+// `&mut self`, and all `&self` methods only pass `self.as_ptr()` as `const EC_POINT *` with
+// `ctx = null_mut()`, so concurrent shared reads across threads cannot race.
+unsafe impl Sync for BsslPoint {}
+
+impl Drop for BsslPoint {
+    fn drop(&mut self) {
+        // SAFETY: By `BsslPoint`'s safety invariant, `self.0` is a non-null, aligned, live,
+        // exclusively owned `EC_POINT` allocated via `EC_POINT_new` and not yet freed. `Drop::drop`
+        // runs at most once per value, so `EC_POINT_free` is called exactly once with no aliases.
+        unsafe { bssl_sys::EC_POINT_free(self.0.as_ptr()) };
+    }
+}
+
+impl Clone for BsslPoint {
+    fn clone(&self) -> Self {
+        let mut dst = Self::new();
+        // SAFETY: By `BsslPoint`'s safety invariant, both `dst.as_mut_ptr()` and `self.as_ptr()`
+        // are non-null, aligned, live `EC_POINT`s allocated on `p256_group()`. `dst` is freshly
+        // allocated and exclusively owned, so it does not alias `self` (read-only).
+        let rc = unsafe { bssl_sys::EC_POINT_copy(dst.as_mut_ptr(), self.as_ptr()) };
+        assert_eq!(rc, 1, "EC_POINT_copy failed");
+        dst
+    }
+}
 
 impl Default for BsslPoint {
     fn default() -> Self {
-        BsslPoint([0u8; 33])
+        Self::identity()
+    }
+}
+
+impl core::fmt::Debug for BsslPoint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("BsslPoint").field(&self.to_bytes33()).finish()
+    }
+}
+
+impl Zeroize for BsslPoint {
+    fn zeroize(&mut self) {
+        let group = p256_group();
+        // SAFETY: `group` is the non-null, aligned, process-static immutable P-256 `EC_GROUP`.
+        // By `BsslPoint`'s safety invariant and `&mut self`, `self.as_mut_ptr()` is a non-null,
+        // aligned, live, exclusively borrowed `EC_POINT` allocated on `group`. Note that
+        // `EC_POINT_set_to_infinity` delegates to `ec_GFp_simple_point_init` (`OPENSSL_memset`,
+        // not `OPENSSL_cleanse`); `EC_POINT_free` cleanses memory on drop.
+        let rc = unsafe { bssl_sys::EC_POINT_set_to_infinity(group, self.as_mut_ptr()) };
+        assert_eq!(rc, 1);
     }
 }
 
 impl BsslPoint {
-    pub const IDENTITY: BsslPoint = BsslPoint([0u8; 33]);
+    /// Allocate a new `EC_POINT` on P-256. Panics if allocation fails.
+    fn new() -> Self {
+        // SAFETY: `p256_group()` returns a non-null, aligned, process-static immutable P-256
+        // `EC_GROUP`. `EC_POINT_new` allocates and initializes a fresh `EC_POINT` on that group
+        // or returns null (checked via `NonNull::new`), establishing `BsslPoint`'s safety invariant.
+        let ptr = unsafe { bssl_sys::EC_POINT_new(p256_group()) };
+        Self(NonNull::new(ptr).expect("EC_POINT_new returned null"))
+    }
+
+    fn as_ptr(&self) -> *const bssl_sys::EC_POINT {
+        self.0.as_ptr()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut bssl_sys::EC_POINT {
+        self.0.as_ptr()
+    }
+
+    /// Return the identity element (point at infinity).
+    pub fn identity() -> BsslPoint {
+        let group = p256_group();
+        let mut pt = Self::new();
+        // Note: EC_POINT_new already zeroes X, Y, and Z via ec_GFp_simple_point_init,
+        // but we call EC_POINT_set_to_infinity explicitly as defense-in-depth against
+        // future BoringSSL changes.
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `pt.as_mut_ptr()` is a non-null, aligned, live, exclusively owned
+        // `EC_POINT` allocated on `group`.
+        let rc = unsafe { bssl_sys::EC_POINT_set_to_infinity(group, pt.as_mut_ptr()) };
+        assert_eq!(rc, 1);
+        pt
+    }
 
     pub fn is_identity(&self) -> Choice {
-        self.ct_eq(&Self::IDENTITY)
+        let group = p256_group();
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `self.as_ptr()` is a non-null, aligned, live `EC_POINT` allocated on
+        // `group`, passed read-only. `EC_POINT_is_at_infinity` checks Z == 0 using constant-time
+        // word masks (`ec_felem_non_zero_mask`).
+        let rc = unsafe { bssl_sys::EC_POINT_is_at_infinity(group, self.as_ptr()) };
+        Choice::from((rc == 1) as u8)
+    }
+
+    /// Serialize this EC_POINT to 33-byte compressed form.
+    /// Returns all-zeros for the point at infinity (identity).
+    ///
+    /// This function is only called at serialization boundaries.
+    fn to_bytes33(&self) -> [u8; POINT_SIZE] {
+        let group = p256_group();
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `self.as_ptr()` is a non-null, aligned, live `EC_POINT` allocated on
+        // `group`, passed read-only.
+        if unsafe { bssl_sys::EC_POINT_is_at_infinity(group, self.as_ptr()) } == 1 {
+            return [0u8; POINT_SIZE];
+        }
+        let mut buf = [0u8; POINT_SIZE];
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `self.as_ptr()` is a non-null, aligned, live `EC_POINT` allocated on
+        // `group`, passed read-only. `buf.as_mut_ptr()` points to a writable, initialized,
+        // non-aliasing `[u8; POINT_SIZE]` buffer of `POINT_SIZE` (33) bytes. `ctx` is permitted
+        // to be null (ignored by BoringSSL).
+        let len = unsafe {
+            bssl_sys::EC_POINT_point2oct(
+                group,
+                self.as_ptr(),
+                bssl_sys::point_conversion_form_t::POINT_CONVERSION_COMPRESSED,
+                buf.as_mut_ptr(),
+                POINT_SIZE,
+                /*ctx=*/ null_mut(),
+            )
+        };
+        assert_eq!(len, POINT_SIZE);
+        buf
     }
 
     /// Return the standard P-256 generator.
@@ -538,139 +574,195 @@ impl BsslPoint {
 
 impl core::ops::Neg for BsslPoint {
     type Output = BsslPoint;
-    /// **Not constant-time:** leaks whether `self` is the identity via `from_bytes` /
-    /// `to_bytes33` (see module docs).
-    fn neg(self) -> BsslPoint {
+    fn neg(mut self) -> BsslPoint {
         let group = p256_group();
-        let pt = EcPointWrapper::from_bytes(&self.0);
-        // SAFETY: group and pt are valid pointers.
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant and by-value ownership, `self.as_mut_ptr()` is a non-null, aligned,
+        // live, exclusively owned `EC_POINT` allocated on `group`. `ctx` may be null.
         let rc = unsafe {
-            bssl_sys::EC_POINT_invert(group, pt.as_mut_ptr(), /* ctx= */ null_mut())
+            bssl_sys::EC_POINT_invert(group, self.as_mut_ptr(), /*ctx=*/ null_mut())
         };
         assert_eq!(rc, 1);
-        BsslPoint(pt.to_bytes33())
-        // pt freed automatically on drop.
+        self
+    }
+}
+
+impl core::ops::Neg for &BsslPoint {
+    type Output = BsslPoint;
+    fn neg(self) -> BsslPoint {
+        -self.clone()
     }
 }
 
 impl core::ops::Add<BsslPoint> for BsslPoint {
     type Output = BsslPoint;
 
-    /// **Not constant-time:** leaks identity inputs/outputs via `from_bytes` / `to_bytes33`, and
-    /// `EC_POINT_add` branches on `self == rhs` and `self == -rhs` (see module docs).
     fn add(self, rhs: BsslPoint) -> BsslPoint {
-        let group = p256_group();
-        let a = EcPointWrapper::from_bytes(&self.0);
-        let b = EcPointWrapper::from_bytes(&rhs.0);
-        let r = EcPointWrapper::new(group);
-        // SAFETY: group, r, a, and b are all valid pointers.
-        let rc = unsafe {
-            bssl_sys::EC_POINT_add(group, r.as_mut_ptr(), a.as_ptr(), b.as_ptr(), null_mut())
-        };
-        assert_eq!(rc, 1);
-        BsslPoint(r.to_bytes33())
-        // r, a, b freed automatically on drop.
+        &self + &rhs
     }
 }
 
 impl core::ops::Add<&BsslPoint> for BsslPoint {
     type Output = BsslPoint;
     fn add(self, rhs: &BsslPoint) -> BsslPoint {
-        self + *rhs
+        &self + rhs
+    }
+}
+
+impl core::ops::Add<BsslPoint> for &BsslPoint {
+    type Output = BsslPoint;
+    fn add(self, rhs: BsslPoint) -> BsslPoint {
+        self + &rhs
+    }
+}
+
+impl core::ops::Add<&BsslPoint> for &BsslPoint {
+    type Output = BsslPoint;
+    fn add(self, rhs: &BsslPoint) -> BsslPoint {
+        let group = p256_group();
+        let mut r = BsslPoint::new();
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `r.as_mut_ptr()`, `self.as_ptr()`, and `rhs.as_ptr()` are non-null,
+        // aligned, live `EC_POINT`s allocated on `group`. `r` is freshly allocated and exclusively
+        // owned, so it does not alias `self` or `rhs`; `self` and `rhs` are passed read-only as
+        // `const EC_POINT *` (aliasing `self == rhs` is supported by `EC_POINT_add`). `ctx` may
+        // be null.
+        let rc = unsafe {
+            bssl_sys::EC_POINT_add(
+                group,
+                r.as_mut_ptr(),
+                self.as_ptr(),
+                rhs.as_ptr(),
+                /*ctx=*/ null_mut(),
+            )
+        };
+        assert_eq!(rc, 1);
+        r
     }
 }
 
 impl core::ops::Sub<BsslPoint> for BsslPoint {
     type Output = BsslPoint;
 
-    /// **Not constant-time** for the same reasons as `Add` (see module docs).
-    fn sub(self, rhs: BsslPoint) -> BsslPoint {
+    fn sub(self, mut rhs: BsslPoint) -> BsslPoint {
         let group = p256_group();
-        let a = EcPointWrapper::from_bytes(&self.0);
-        let b = EcPointWrapper::from_bytes(&rhs.0);
-        // Negate b in place
-        // SAFETY: group and b are valid pointers.
+        // Negate rhs in place since we own it.
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant and by-value ownership, `rhs.as_mut_ptr()` is a non-null, aligned,
+        // live, exclusively owned `EC_POINT` allocated on `group`. `ctx` may be null.
         let rc = unsafe {
-            bssl_sys::EC_POINT_invert(group, b.as_mut_ptr(), /* ctx= */ null_mut())
+            bssl_sys::EC_POINT_invert(group, rhs.as_mut_ptr(), /*ctx=*/ null_mut())
         };
         assert_eq!(rc, 1);
-        let r = EcPointWrapper::new(group);
-        // SAFETY: group, r, a, and b are all valid pointers.
+        &self + &rhs
+    }
+}
+
+impl core::ops::Sub<&BsslPoint> for BsslPoint {
+    type Output = BsslPoint;
+    fn sub(self, rhs: &BsslPoint) -> BsslPoint {
+        self - rhs.clone()
+    }
+}
+
+impl core::ops::Sub<BsslPoint> for &BsslPoint {
+    type Output = BsslPoint;
+    fn sub(self, mut rhs: BsslPoint) -> BsslPoint {
+        let group = p256_group();
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant and by-value ownership, `rhs.as_mut_ptr()` is a non-null, aligned,
+        // live, exclusively owned `EC_POINT` allocated on `group`. `ctx` may be null.
         let rc = unsafe {
-            bssl_sys::EC_POINT_add(
-                group,
-                r.as_mut_ptr(),
-                a.as_ptr(),
-                b.as_ptr(),
-                /* ctx= */ null_mut(),
-            )
+            bssl_sys::EC_POINT_invert(group, rhs.as_mut_ptr(), /*ctx=*/ null_mut())
         };
         assert_eq!(rc, 1);
-        BsslPoint(r.to_bytes33())
-        // r, a, b freed automatically on drop.
+        self + &rhs
+    }
+}
+
+impl core::ops::Sub<&BsslPoint> for &BsslPoint {
+    type Output = BsslPoint;
+    fn sub(self, rhs: &BsslPoint) -> BsslPoint {
+        self - rhs.clone()
     }
 }
 
 impl core::ops::Mul<BsslScalar> for BsslPoint {
     type Output = BsslPoint;
 
-    /// **Constant-time in non-zero scalars** (`EC_POINT_mul` with a null generator uses
-    /// constant-time 5-bit windowed scalar multiplication, assuming `rhs` is reduced mod order),
-    /// **but leaks `rhs == 0` and `self == identity`**: `from_bytes` and `to_bytes33` short-circuit
-    /// on the identity.
     fn mul(self, rhs: BsslScalar) -> BsslPoint {
-        let group = p256_group();
-        let pt = EcPointWrapper::from_bytes(&self.0);
-        let bn_s = BnWrapper::from_bytes(&rhs.0);
-        let r = EcPointWrapper::new(group);
-        // r = NULL*gen + pt*bn_s  (i.e. pt * scalar)
-        // SAFETY: group, r, pt, and bn_s are all valid pointers.
-        let rc = unsafe {
-            bssl_sys::EC_POINT_mul(
-                group,
-                r.as_mut_ptr(),
-                null(),
-                pt.as_ptr(),
-                bn_s.as_ptr(),
-                /* ctx= */ null_mut(),
-            )
-        };
-        assert_eq!(rc, 1);
-        BsslPoint(r.to_bytes33())
-        // r, pt, bn_s freed automatically on drop.
+        &self * &rhs
     }
 }
 
 impl core::ops::Mul<&BsslScalar> for BsslPoint {
     type Output = BsslPoint;
     fn mul(self, rhs: &BsslScalar) -> BsslPoint {
-        self * *rhs
+        &self * rhs
+    }
+}
+
+impl core::ops::Mul<BsslScalar> for &BsslPoint {
+    type Output = BsslPoint;
+    fn mul(self, rhs: BsslScalar) -> BsslPoint {
+        self * &rhs
     }
 }
 
 impl core::ops::Mul<&BsslScalar> for &BsslPoint {
     type Output = BsslPoint;
     fn mul(self, rhs: &BsslScalar) -> BsslPoint {
-        *self * *rhs
-    }
-}
-
-impl ConditionallySelectable for BsslPoint {
-    /// Constant-time byte-wise masked select over the 33-byte compressed encoding.
-    fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        let mut res = [0u8; 33];
-        for i in 0..33 {
-            res[i] = u8::conditional_select(&a.0[i], &b.0[i], choice);
-        }
-        BsslPoint(res)
+        let group = p256_group();
+        let bn_s = BnWrapper::from_bytes(&rhs.0);
+        let mut r = BsslPoint::new();
+        // r = NULL*gen + self*bn_s  (i.e. self * scalar)
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `r.as_mut_ptr()` and `self.as_ptr()` are non-null, aligned, live
+        // `EC_POINT`s allocated on `group`, and `r` is freshly allocated and exclusively owned so
+        // it does not alias `self` (read-only). By `BnWrapper`'s safety invariant, `bn_s.as_ptr()`
+        // is a non-null, aligned, live, initialized `BIGNUM`, passed read-only. Passing
+        // `g_scalar = null()` is valid because both `self` and `bn_s` are non-null. `ctx` may be
+        // null.
+        let rc = unsafe {
+            bssl_sys::EC_POINT_mul(
+                group,
+                r.as_mut_ptr(),
+                null(),
+                self.as_ptr(),
+                bn_s.as_ptr(),
+                /*ctx=*/ null_mut(),
+            )
+        };
+        assert_eq!(rc, 1);
+        r
+        // bn_s freed automatically on drop.
     }
 }
 
 impl ConstantTimeEq for BsslPoint {
     fn ct_eq(&self, other: &Self) -> Choice {
-        self.0.as_slice().ct_eq(other.0.as_slice())
+        let group = p256_group();
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `self.as_ptr()` and `other.as_ptr()` are non-null, aligned, live
+        // `EC_POINT`s allocated on `group`, passed read-only (aliasing `self == other` is
+        // permitted). `ctx` may be null. `EC_POINT_cmp` delegates to `ec_GFp_simple_points_equal`,
+        // which compares Jacobian coordinates in constant time and returns 0 for equality, 1 for
+        // inequality, or -1 on error (checked below).
+        let rc = unsafe {
+            bssl_sys::EC_POINT_cmp(group, self.as_ptr(), other.as_ptr(), /*ctx=*/ null_mut())
+        };
+        assert!(rc >= 0, "EC_POINT_cmp failed");
+        Choice::from((rc == 0) as u8)
     }
 }
+
+impl PartialEq for BsslPoint {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
+}
+
+impl Eq for BsslPoint {}
 
 // ---------------------------------------------------------------------------
 // Public API functions
@@ -678,40 +770,61 @@ impl ConstantTimeEq for BsslPoint {
 
 pub fn point_generator() -> BsslPoint {
     let group = p256_group();
-    // SAFETY: p256_group() returns a valid group, so EC_GROUP_get0_generator
-    // is safe to call and returns a valid pointer owned by the group.
+    // SAFETY: `group` is the non-null, aligned, process-static immutable P-256 `EC_GROUP`, so
+    // `EC_GROUP_get0_generator` returns a read-only pointer to `group`'s static generator
+    // `EC_POINT` valid for the lifetime of the process (asserted non-null below; never freed).
     let generator = unsafe { bssl_sys::EC_GROUP_get0_generator(group) };
     assert!(!generator.is_null());
-    // Use raw_to_bytes33 to serialize the borrowed pointer without copying.
-    BsslPoint(EcPointWrapper::raw_to_bytes33(generator))
+    let mut pt = BsslPoint::new();
+    // SAFETY: By `BsslPoint`'s safety invariant, `pt.as_mut_ptr()` is a non-null, aligned, live,
+    // freshly allocated, exclusively owned `EC_POINT` on `group`, so it does not alias the static
+    // read-only `generator` `EC_POINT` on the same group.
+    let rc = unsafe { bssl_sys::EC_POINT_copy(pt.as_mut_ptr(), generator) };
+    assert_eq!(rc, 1, "EC_POINT_copy failed");
+    pt
 }
 
 /// Not constant-time, but operates only on untrusted public input.
 pub fn decode_point(input: &[u8]) -> (CtOption<BsslPoint>, &[u8]) {
-    if input.len() < 33 {
-        return (CtOption::new(BsslPoint([0u8; 33]), Choice::from(0u8)), input);
+    if input.len() < POINT_SIZE {
+        return (CtOption::new(BsslPoint::identity(), Choice::from(0u8)), input);
     }
-    let mut bytes = [0u8; 33];
-    bytes.copy_from_slice(&input[..33]);
+    let mut bytes = [0u8; POINT_SIZE];
+    bytes.copy_from_slice(&input[..POINT_SIZE]);
 
-    if bytes == [0u8; 33] {
-        return (CtOption::new(BsslPoint(bytes), Choice::from(1u8)), &input[33..]);
+    if bytes == [0u8; POINT_SIZE] {
+        return (CtOption::new(BsslPoint::identity(), Choice::from(1u8)), &input[POINT_SIZE..]);
     }
 
     let group = p256_group();
-    let pt = EcPointWrapper::new(group);
-    // SAFETY: group and pt are valid pointers, bytes points to a 33-byte buffer.
+    let mut pt = BsslPoint::new();
+    // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s safety
+    // invariant, `pt.as_mut_ptr()` is a non-null, aligned, live, exclusively owned `EC_POINT`
+    // allocated on `group`. `bytes.as_ptr()` points to a readable, initialized, non-aliasing
+    // `[u8; POINT_SIZE]` buffer of `POINT_SIZE` (33) bytes. `ctx` may be null.
     let r = unsafe {
-        bssl_sys::EC_POINT_oct2point(group, pt.as_mut_ptr(), bytes.as_ptr(), 33, null_mut())
+        bssl_sys::EC_POINT_oct2point(
+            group,
+            pt.as_mut_ptr(),
+            bytes.as_ptr(),
+            POINT_SIZE,
+            /*ctx=*/ null_mut(),
+        )
     };
     if r != 1 {
-        // If oct2point fails, it leaves errors on the queue. Clear them.
+        // If oct2point fails, it leaves errors on the queue. Clear them and reset pt to identity.
+        // SAFETY: `ERR_clear_error` clears BoringSSL's thread-local error queue and has no
+        // pointer preconditions.
         unsafe { bssl_sys::ERR_clear_error() };
+        // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
+        // safety invariant, `pt.as_mut_ptr()` is a non-null, aligned, live, exclusively owned
+        // `EC_POINT` allocated on `group` (failed `EC_POINT_oct2point` leaves `pt` live).
+        let rc = unsafe { bssl_sys::EC_POINT_set_to_infinity(group, pt.as_mut_ptr()) };
+        assert_eq!(rc, 1);
     }
-    // pt freed automatically on drop.
 
     let valid = Choice::from((r == 1) as u8);
-    (CtOption::new(BsslPoint(bytes), valid), &input[33..])
+    (CtOption::new(pt, valid), &input[POINT_SIZE..])
 }
 
 /// P-256 group order in big-endian, lazily initialized from BoringSSL.
@@ -735,7 +848,7 @@ pub fn decode_scalar(input: &[u8]) -> (CtOption<BsslScalar>, &[u8]) {
 }
 
 pub fn encode_point(point: &BsslPoint, out: &mut Vec<u8>) {
-    out.extend_from_slice(&point.0);
+    out.extend_from_slice(&point.to_bytes33());
 }
 
 pub fn encode_scalar(scalar: &BsslScalar, out: &mut Vec<u8>) {
@@ -751,9 +864,14 @@ pub fn hash_to_point(msgs: &[&[u8]], dsts: &[&[u8]]) -> Result<BsslPoint, &'stat
     let dst_cat: Vec<u8> = dsts.iter().flat_map(|d| d.iter().copied()).collect();
 
     let group = p256_group();
-    let pt = EcPointWrapper::new(group);
-    // SAFETY: group and pt are valid pointers. dst_cat and msg_cat slices
-    // provide valid pointers and lengths to byte buffers.
+    let mut pt = BsslPoint::new();
+    // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s safety
+    // invariant, `pt.as_mut_ptr()` is a non-null, aligned, live, exclusively owned `EC_POINT`
+    // allocated on `group` and does not alias `dst_cat` or `msg_cat`. `dst_cat.as_ptr()` and
+    // `msg_cat.as_ptr()` are non-null and valid for reads of `dst_cat.len()` and `msg_cat.len()`
+    // initialized bytes respectively (when `dst_cat` is empty, BoringSSL rejects `dst_len == 0`
+    // without dereferencing; when `msg_cat` is empty, `EVP_DigestUpdate` does not dereference the
+    // pointer for length 0).
     let rc = unsafe {
         bssl_sys::EC_hash_to_curve_p256_xmd_sha256_sswu(
             group,
@@ -767,8 +885,7 @@ pub fn hash_to_point(msgs: &[&[u8]], dsts: &[&[u8]]) -> Result<BsslPoint, &'stat
     if rc != 1 {
         return Err("hash_to_curve failed");
     }
-    Ok(BsslPoint(pt.to_bytes33()))
-    // pt freed automatically on drop.
+    Ok(pt)
 }
 
 /// Hash to a scalar mod the P-256 order (RFC 9380 §5).
@@ -788,8 +905,8 @@ pub fn hash_to_scalar(msgs: &[&[u8]], dsts: &[&[u8]]) -> Result<BsslScalar, &'st
 
     // Interpret as big-endian integer and reduce mod order
     let bn = BnWrapper::from_bytes(&uniform_bytes);
-    let bn_r = BnWrapper::new();
-    let ctx = BnCtxWrapper::new();
+    let mut bn_r = BnWrapper::new();
+    let mut ctx = BnCtxWrapper::new();
     // BN_nnmod computes non-negative remainder.
     // SAFETY: bn_r, bn, p256_order(), and ctx are all valid pointers.
     let rc = unsafe {
@@ -827,8 +944,7 @@ impl Sha256 {
 
     fn finalize(mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        // SAFETY: `out` has SHA256_DIGEST_LENGTH (=32) bytes and `self.0` is a valid initialized
-        // SHA256_CTX.
+        // SAFETY: `out` has SHA256_DIGEST_LENGTH (=32) bytes and `self.0` is a valid initialized SHA256_CTX.
         let r = unsafe { bssl_sys::SHA256_Final(out.as_mut_ptr(), &mut self.0) };
         assert_eq!(r, 1);
         out
@@ -884,12 +1000,11 @@ fn expand_message_xmd_sha256(
     Ok(uniform_bytes)
 }
 
-/// Sample a uniformly random scalar in `[0, order)` (may return zero; see
-/// `random_non_zero_scalar`).
+/// Sample a uniformly random scalar in `[0, order)` (may return zero; see `random_non_zero_scalar`).
 pub fn random_scalar() -> BsslScalar {
     // Use BoringSSL's built-in CSPRNG.
     let order = p256_order();
-    let bn = BnWrapper::new();
+    let mut bn = BnWrapper::new();
     // SAFETY: bn and order are valid pointers.
     let rc = unsafe { bssl_sys::BN_rand_range(bn.as_mut_ptr(), order) };
     assert_eq!(rc, 1);
@@ -939,7 +1054,7 @@ impl AthmBackend for BoringSslBackend {
     }
 
     fn point_identity() -> Self::Point {
-        BsslPoint::IDENTITY
+        BsslPoint::identity()
     }
 
     fn point_generator() -> Self::Point {
@@ -1082,12 +1197,10 @@ mod tests {
     #[test]
     fn test_point_scalar_mul_identity() {
         let g = point_generator();
-        let _zero = BsslScalar::ZERO;
-        // G * 0 should be identity (but encoded as compressed point).
-        // BoringSSL returns point at infinity -> serialization is 0x00.
-        // Actually EC_POINT_mul with zero scalar gives infinity which
-        // can't be compressed normally. Let's test G * 1 = G instead.
-        let g1 = g * BsslScalar::ONE;
+        let g0 = &g * BsslScalar::ZERO;
+        assert!(bool::from(g0.is_identity()));
+        assert!(bool::from(g0.ct_eq(&BsslPoint::identity())));
+        let g1 = &g * BsslScalar::ONE;
         assert!(bool::from(g1.ct_eq(&g)));
     }
 
@@ -1095,11 +1208,11 @@ mod tests {
     fn test_point_add_sub() {
         let g = point_generator();
         let two = BsslScalar::from(2u64);
-        let g2 = g * two;
-        let g_plus_g = g + g;
+        let g2 = &g * two;
+        let g_plus_g = &g + &g;
         assert!(bool::from(g2.ct_eq(&g_plus_g)));
 
-        let back = g2 - g;
+        let back = &g2 - &g;
         assert!(bool::from(back.ct_eq(&g)));
     }
 
@@ -1269,5 +1382,47 @@ mod tests {
         let (res, rest) = decode_point(&bad_point_2);
         assert!(!bool::from(res.is_some()));
         assert_eq!(rest.len(), 0);
+    }
+
+    #[test]
+    fn test_point_zeroize() {
+        let g = point_generator();
+        let mut p = g.clone();
+        assert!(!bool::from(p.is_identity()));
+
+        p.zeroize();
+        assert!(bool::from(p.is_identity()));
+        assert!(bool::from(p.ct_eq(&BsslPoint::identity())));
+        // Point remains a valid identity element usable in further operations.
+        assert!(bool::from((&p + &g).ct_eq(&g)));
+
+        // Zeroizing an already-identity point is a valid no-op.
+        p.zeroize();
+        assert!(bool::from(p.is_identity()));
+    }
+
+    #[test]
+    fn test_point_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<BsslPoint>();
+        assert_send_sync::<BsslScalar>();
+        assert_send_sync::<crate::GenericParams<BoringSslBackend>>();
+        assert_send_sync::<crate::GenericPublicKey<BoringSslBackend>>();
+        assert_send_sync::<crate::GenericPrivateKey<BoringSslBackend>>();
+
+        // Exercise concurrent read-only operations on a shared &BsslPoint.
+        let g = point_generator();
+        let expected = &g + &g;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let g_ref = &g;
+                    s.spawn(move || g_ref + g_ref)
+                })
+                .collect();
+            for handle in handles {
+                assert!(bool::from(handle.join().unwrap().ct_eq(&expected)));
+            }
+        });
     }
 }
