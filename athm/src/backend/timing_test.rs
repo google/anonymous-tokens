@@ -22,20 +22,20 @@
 //!
 //! Expected behavior is declared per backend via [`TimingProfile`]:
 //! - `rustcrypto` uses complete projective formulas and is constant-time everywhere.
-//! - `boringssl` currently leaks on point arithmetic and issuance because points are stored as
-//!   compressed bytes and re-decoded on each op (see `boringssl.rs`).
+//! - `boringssl` is constant-time except that on x86-64 point addition and
+//!   subtraction are faster when the operands cancel (see `boringssl.rs`).
 //!
 //! Tests assert the declared [`TimingProfile`] expectation rather than skipping
 //! known leaks, so both regressions and fixes surface immediately.
 //!
 //! # Methodology
 //!
-//! - Each test compares input [`Class`]es that run the exact same operation and differ only in
-//!   secret operand values.
-//! - Classes are timed in calibrated batches (exceeding `Instant::now()` overhead) and sampled in
-//!   shuffled round-robin order to neutralize CPU/cache drift.
-//! - Spread is evaluated at the **10th percentile** (`p10`), since preemption and frequency scaling
-//!   skew timings strictly upward.
+//! - Each test compares input [`Class`]es that run the exact same operation and
+//!   differ only in secret operand values.
+//! - Classes are timed in calibrated batches (exceeding `Instant::now()` overhead)
+//!   and sampled in shuffled round-robin order to neutralize CPU/cache drift.
+//! - Spread is evaluated at the **10th percentile** (`p10`), since preemption
+//!   and frequency scaling skew timings strictly upward.
 //!
 //! # Running
 //!
@@ -62,8 +62,12 @@ trait TimingProfile: AthmBackend + Clone {
     const NAME: &'static str;
 
     /// Whether point arithmetic is independent of operand values (identity,
-    /// doubling, and inverses).
+    /// doubling, and scalar multiplication).
     const CT_POINT_ARITHMETIC: bool;
+
+    /// Whether point addition and subtraction take the same time when the
+    /// operands cancel (`P + (-P)`, `P - P`) as otherwise.
+    const CT_POINT_CANCELLATION: bool;
 
     /// Whether `token_response` is independent of `hidden_metadata`.
     const CT_ISSUANCE: bool;
@@ -73,14 +77,18 @@ trait TimingProfile: AthmBackend + Clone {
 impl TimingProfile for crate::backend::rustcrypto::RustCryptoBackend {
     const NAME: &'static str = "rustcrypto";
     const CT_POINT_ARITHMETIC: bool = true;
+    const CT_POINT_CANCELLATION: bool = true;
     const CT_ISSUANCE: bool = true;
 }
 
 #[cfg(feature = "boringssl")]
 impl TimingProfile for crate::backend::boringssl::BoringSslBackend {
     const NAME: &'static str = "boringssl";
-    const CT_POINT_ARITHMETIC: bool = false;
-    const CT_ISSUANCE: bool = false;
+    const CT_POINT_ARITHMETIC: bool = true;
+    // BoringSSL's x86-64 `ecp_nistz256_point_add` short-circuits `P + (-P)`
+    // (~1.7x faster); AArch64 and Fiat fall through to the full add path.
+    const CT_POINT_CANCELLATION: bool = !cfg!(target_arch = "x86_64");
+    const CT_ISSUANCE: bool = true;
 }
 
 // ===========================================================================
@@ -361,59 +369,123 @@ fn random_point<B: AthmBackend>() -> B::Point {
     B::point_generator() * B::random_scalar()
 }
 
-/// Point addition must not leak equal, inverse, or identity operands (hit by
+/// Point addition must not leak equal or identity operands (hit by
 /// `create_issuance_proof` when `i == 0` or `i == hidden_metadata`).
 fn point_add_is_constant_time<B: TimingProfile>() {
     check("point_add_is_constant_time", B::NAME, B::CT_POINT_ARITHMETIC, PRIMITIVE, || {
         let p = random_point::<B>();
         let q = random_point::<B>();
-        let neg_p = -p;
         let id = B::point_identity();
         vec![
-            Class::new("P + Q", move || {
-                black_box(black_box(p) + black_box(q));
-            }),
-            Class::new("P + P", move || {
-                black_box(black_box(p) + black_box(p));
-            }),
-            Class::new("P + (-P)", move || {
-                black_box(black_box(p) + black_box(neg_p));
-            }),
-            Class::new("O + P", move || {
-                black_box(black_box(id) + black_box(p));
-            }),
+            {
+                let p = p.clone();
+                Class::new("P + Q", move || {
+                    black_box(black_box(p.clone()) + black_box(&q));
+                })
+            },
+            {
+                let p = p.clone();
+                Class::new("P + P", move || {
+                    black_box(black_box(p.clone()) + black_box(&p));
+                })
+            },
+            {
+                let id = id.clone();
+                let p = p.clone();
+                Class::new("O + P", move || {
+                    black_box(black_box(id.clone()) + black_box(&p));
+                })
+            },
             Class::new("P + O", move || {
-                black_box(black_box(p) + black_box(id));
+                black_box(black_box(p.clone()) + black_box(&id));
             }),
         ]
     });
 }
 
-/// Point subtraction must not leak equal, inverse, or identity operands.
+/// Point addition must not leak whether the operands cancel.
+fn point_add_is_constant_time_when_operands_cancel<B: TimingProfile>() {
+    check(
+        "point_add_is_constant_time_when_operands_cancel",
+        B::NAME,
+        B::CT_POINT_CANCELLATION,
+        PRIMITIVE,
+        || {
+            let p = random_point::<B>();
+            let q = random_point::<B>();
+            let neg_p = -p.clone();
+            vec![
+                {
+                    let p = p.clone();
+                    Class::new("P + Q", move || {
+                        black_box(black_box(p.clone()) + black_box(&q));
+                    })
+                },
+                Class::new("P + (-P)", move || {
+                    black_box(black_box(p.clone()) + black_box(&neg_p));
+                }),
+            ]
+        },
+    );
+}
+
+/// Point subtraction must not leak inverse or identity operands.
 fn point_sub_is_constant_time<B: TimingProfile>() {
     check("point_sub_is_constant_time", B::NAME, B::CT_POINT_ARITHMETIC, PRIMITIVE, || {
         let p = random_point::<B>();
         let q = random_point::<B>();
-        let neg_p = -p;
+        let neg_p = -p.clone();
         let id = B::point_identity();
         vec![
-            Class::new("P - Q", move || {
-                black_box(black_box(p) - black_box(q));
-            }),
-            Class::new("P - (-P)", move || {
-                black_box(black_box(p) - black_box(neg_p));
-            }),
-            Class::new("P - P", move || {
-                black_box(black_box(p) - black_box(p));
-            }),
-            Class::new("P - O", move || {
-                black_box(black_box(p) - black_box(id));
-            }),
+            {
+                let p = p.clone();
+                Class::new("P - Q", move || {
+                    black_box(black_box(p.clone()) - black_box(&q));
+                })
+            },
+            {
+                let p = p.clone();
+                Class::new("P - (-P)", move || {
+                    black_box(black_box(p.clone()) - black_box(&neg_p));
+                })
+            },
+            {
+                let p = p.clone();
+                let id = id.clone();
+                Class::new("P - O", move || {
+                    black_box(black_box(p.clone()) - black_box(&id));
+                })
+            },
             Class::new("O - P", move || {
-                black_box(black_box(id) - black_box(p));
+                black_box(black_box(id.clone()) - black_box(&p));
             }),
         ]
     });
+}
+
+/// Point subtraction must not leak whether the operands cancel.
+fn point_sub_is_constant_time_when_operands_cancel<B: TimingProfile>() {
+    check(
+        "point_sub_is_constant_time_when_operands_cancel",
+        B::NAME,
+        B::CT_POINT_CANCELLATION,
+        PRIMITIVE,
+        || {
+            let p = random_point::<B>();
+            let q = random_point::<B>();
+            vec![
+                {
+                    let p = p.clone();
+                    Class::new("P - Q", move || {
+                        black_box(black_box(p.clone()) - black_box(&q));
+                    })
+                },
+                Class::new("P - P", move || {
+                    black_box(black_box(p.clone()) - black_box(&p));
+                }),
+            ]
+        },
+    );
 }
 
 /// Scalar multiplication of a non-identity point must not leak a non-zero
@@ -423,7 +495,7 @@ fn point_mul_is_constant_time_in_the_scalar<B: TimingProfile>() {
     check(
         "point_mul_is_constant_time_in_the_scalar",
         B::NAME,
-        /* expect_constant_time= */ true,
+        /*expect_constant_time=*/ true,
         PRIMITIVE,
         || {
             let p = random_point::<B>();
@@ -433,20 +505,32 @@ fn point_mul_is_constant_time_in_the_scalar<B: TimingProfile>() {
             let large = B::Scalar::from(u64::MAX);
             let random = B::random_non_zero_scalar();
             vec![
-                Class::new("P * 1", move || {
-                    black_box(black_box(p) * black_box(one));
-                }),
-                Class::new("P * 2", move || {
-                    black_box(black_box(p) * black_box(two));
-                }),
-                Class::new("P * 3", move || {
-                    black_box(black_box(p) * black_box(small));
-                }),
-                Class::new("P * (2^64 - 1)", move || {
-                    black_box(black_box(p) * black_box(large));
-                }),
+                {
+                    let p = p.clone();
+                    Class::new("P * 1", move || {
+                        black_box(black_box(p.clone()) * black_box(one));
+                    })
+                },
+                {
+                    let p = p.clone();
+                    Class::new("P * 2", move || {
+                        black_box(black_box(p.clone()) * black_box(two));
+                    })
+                },
+                {
+                    let p = p.clone();
+                    Class::new("P * 3", move || {
+                        black_box(black_box(p.clone()) * black_box(small));
+                    })
+                },
+                {
+                    let p = p.clone();
+                    Class::new("P * (2^64 - 1)", move || {
+                        black_box(black_box(p.clone()) * black_box(large));
+                    })
+                },
                 Class::new("P * random", move || {
-                    black_box(black_box(p) * black_box(random));
+                    black_box(black_box(p.clone()) * black_box(random));
                 }),
             ]
         },
@@ -467,14 +551,17 @@ fn point_mul_is_constant_time_in_the_point<B: TimingProfile>() {
             let zero = B::scalar_zero();
             let random = B::random_non_zero_scalar();
             vec![
-                Class::new("P * random", move || {
-                    black_box(black_box(p) * black_box(random));
-                }),
+                {
+                    let p = p.clone();
+                    Class::new("P * random", move || {
+                        black_box(black_box(p.clone()) * black_box(random));
+                    })
+                },
                 Class::new("P * 0", move || {
-                    black_box(black_box(p) * black_box(zero));
+                    black_box(black_box(p.clone()) * black_box(zero));
                 }),
                 Class::new("O * random", move || {
-                    black_box(black_box(id) * black_box(random));
+                    black_box(black_box(id.clone()) * black_box(random));
                 }),
             ]
         },
@@ -488,10 +575,10 @@ fn point_neg_is_constant_time<B: TimingProfile>() {
         let id = B::point_identity();
         vec![
             Class::new("-P", move || {
-                black_box(-black_box(p));
+                black_box(-black_box(p.clone()));
             }),
             Class::new("-O", move || {
-                black_box(-black_box(id));
+                black_box(-black_box(id.clone()));
             }),
         ]
     });
@@ -502,7 +589,7 @@ fn scalar_add_is_constant_time<B: TimingProfile>() {
     check(
         "scalar_add_is_constant_time",
         B::NAME,
-        /* expect_constant_time= */ true,
+        /*expect_constant_time=*/ true,
         PRIMITIVE,
         || {
             let zero = B::scalar_zero();
@@ -532,7 +619,7 @@ fn scalar_sub_is_constant_time<B: TimingProfile>() {
     check(
         "scalar_sub_is_constant_time",
         B::NAME,
-        /* expect_constant_time= */ true,
+        /*expect_constant_time=*/ true,
         PRIMITIVE,
         || {
             let zero = B::scalar_zero();
@@ -562,7 +649,7 @@ fn scalar_mul_is_constant_time<B: TimingProfile>() {
     check(
         "scalar_mul_is_constant_time",
         B::NAME,
-        /* expect_constant_time= */ true,
+        /*expect_constant_time=*/ true,
         PRIMITIVE,
         || {
             let zero = B::scalar_zero();
@@ -592,7 +679,7 @@ fn scalar_invert_is_constant_time<B: TimingProfile>() {
     check(
         "scalar_invert_is_constant_time",
         B::NAME,
-        /* expect_constant_time= */ true,
+        /*expect_constant_time=*/ true,
         PRIMITIVE,
         || {
             let zero = B::scalar_zero();
@@ -672,7 +759,7 @@ fn verify_token_is_constant_time_in_metadata<B: TimingProfile>() {
     check(
         "verify_token_is_constant_time_in_metadata",
         B::NAME,
-        /* expect_constant_time= */ true,
+        /*expect_constant_time=*/ true,
         PROTOCOL,
         || {
             let params = GenericParams::<B>::new_generic(TIMING_N_BUCKETS, b"timing_test".to_vec())
@@ -728,7 +815,7 @@ fn harness_detects_synthetic_leak() {
     check(
         "harness_detects_synthetic_leak",
         "self-test",
-        /* expect_constant_time= */ false,
+        /*expect_constant_time=*/ false,
         PRIMITIVE,
         || {
             vec![
@@ -756,8 +843,18 @@ macro_rules! timing_suite {
             }
 
             #[test]
+            fn point_add_is_constant_time_when_operands_cancel() {
+                super::point_add_is_constant_time_when_operands_cancel::<$backend>();
+            }
+
+            #[test]
             fn point_sub_is_constant_time() {
                 super::point_sub_is_constant_time::<$backend>();
+            }
+
+            #[test]
+            fn point_sub_is_constant_time_when_operands_cancel() {
+                super::point_sub_is_constant_time_when_operands_cancel::<$backend>();
             }
 
             #[test]
