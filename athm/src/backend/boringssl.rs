@@ -16,13 +16,16 @@
 //!
 //! # Constant-time properties
 //!
-//! - **Scalar arithmetic** is constant-time (relies on fixed 4-word `BIGNUM` widths).
+//! - **Scalar arithmetic, `decode_scalar`, and `hash_to_scalar`** avoid secret-dependent
+//!   branches and variable-time division (relying on fixed 4-word `BIGNUM` widths and
+//!   branchless big-endian reduction mod the P-256 order).
 //! - **Point arithmetic** on the owned `EC_POINT`s is constant-time, except that
 //!   `EC_POINT_add` (and so `Sub`) branches on `P == Q`, and on x86-64 also
 //!   short-circuits `P + (-P)` (~1.7x faster). Don't add secret points that may be
-//!   equal or inverse.
-//! - **Encoding, decoding and `hash_to_scalar`** are not constant-time; use them only on
-//!   public data.
+//!   equal or inverse. Inside `EC_POINT_mul` (`ecp_nistz256_windowed_mul`), those
+//!   branches are algebraically unreachable for all canonical scalars `< order`.
+//! - **Point encoding and decoding** (`to_bytes33`, `decode_point`) are not constant-time;
+//!   use them only on public data.
 
 use super::AthmBackend;
 use core::ptr::{null, null_mut, NonNull};
@@ -31,6 +34,56 @@ use zeroize::Zeroize;
 
 pub const SCALAR_SIZE: usize = 32;
 pub const POINT_SIZE: usize = 33; // Compressed P-256 point
+
+/// NIST P-256 group order `n` in big-endian byte order.
+const P256_ORDER_BYTES: [u8; SCALAR_SIZE] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+/// `2^256 mod n` for the NIST P-256 group order `n`, in big-endian byte order.
+const TWO_POW_256_MOD_P256_ORDER_BYTES: [u8; SCALAR_SIZE] = [
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x43, 0x19, 0x05, 0x52, 0x58, 0xe8, 0x61, 0x7b, 0x0c, 0x46, 0x35, 0x3d, 0x03, 0x9c, 0xda, 0xaf,
+];
+
+/// Constant-time big-endian subtraction `a - b` returning `(diff_mod_2_256, borrow)`,
+/// where `borrow` is `1` iff `a < b` and `0` otherwise.
+///
+/// Uses only wrapping `u32` arithmetic so overflow-check builds emit no conditional trap.
+fn ct_sub_be32(a: &[u8; SCALAR_SIZE], b: &[u8; SCALAR_SIZE]) -> ([u8; SCALAR_SIZE], u8) {
+    let mut out = [0u8; SCALAR_SIZE];
+    let mut borrow = 0u32;
+    for i in (0..SCALAR_SIZE).rev() {
+        let diff = (a[i] as u32).wrapping_sub(b[i] as u32).wrapping_sub(borrow);
+        out[i] = diff as u8;
+        borrow = (diff >> 8) & 1;
+    }
+    (out, borrow as u8)
+}
+
+/// Constant-time reduction of a 48-byte big-endian unsigned integer modulo the P-256 order `n`.
+///
+/// Splits `bytes = hi * 2^256 + lo` with `0 <= hi < 2^128 < n` and `0 <= lo < 2^256 < 2 * n`,
+/// reduces `lo` with a single branchless conditional subtraction of `n`, and evaluates
+/// `hi * (2^256 mod n) + lo_red (mod n)` using fixed 4-word `BIGNUM` arithmetic (avoiding
+/// `BN_nnmod` / `BN_div`).
+fn reduce_bytes48_mod_order(bytes: &[u8; 48]) -> [u8; SCALAR_SIZE] {
+    let mut hi = [0u8; SCALAR_SIZE];
+    hi[16..].copy_from_slice(&bytes[..16]);
+    let mut lo = [0u8; SCALAR_SIZE];
+    lo.copy_from_slice(&bytes[16..]);
+    let (lo_minus_n, borrow) = ct_sub_be32(&lo, &P256_ORDER_BYTES);
+    let lo_red = BsslScalar::conditional_select(
+        &BsslScalar(lo_minus_n),
+        &BsslScalar(lo),
+        Choice::from(borrow),
+    );
+    let hi_scaled = bn_mod_mul_mont(&hi, &TWO_POW_256_MOD_P256_ORDER_BYTES);
+    // SAFETY: Both `hi_scaled` and `lo_red.0` are canonical big-endian integers strictly less
+    // than `P256_ORDER_BYTES`.
+    unsafe { bn_mod_op_quick(&hi_scaled, &lo_red.0, bssl_sys::BN_mod_add_quick) }
+}
 
 // ---------------------------------------------------------------------------
 // RAII wrappers for BoringSSL types
@@ -400,9 +453,14 @@ impl<'a> core::iter::Sum<&'a BsslScalar> for BsslScalar {
 
 impl ConditionallySelectable for BsslScalar {
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
+        // Compute the all-zeros / all-ones byte mask with `wrapping_sub` rather than
+        // `u8::conditional_select`: `subtle` 2.6.1 uses checked unary negation on
+        // `choice.unwrap_u8() as i8`, which emits a branch to `panic_const_neg_overflow`
+        // under `-Coverflow-checks=yes`.
+        let mask = 0u8.wrapping_sub(choice.unwrap_u8());
         let mut res = [0u8; SCALAR_SIZE];
         for i in 0..SCALAR_SIZE {
-            res[i] = u8::conditional_select(&a.0[i], &b.0[i], choice);
+            res[i] = a.0[i] ^ (mask & (a.0[i] ^ b.0[i]));
         }
         BsslScalar(res)
     }
@@ -827,15 +885,8 @@ pub fn decode_point(input: &[u8]) -> (CtOption<BsslPoint>, &[u8]) {
     (CtOption::new(pt, valid), &input[POINT_SIZE..])
 }
 
-/// P-256 group order in big-endian, lazily initialized from BoringSSL.
-fn p256_order_bytes() -> &'static [u8; SCALAR_SIZE] {
-    use std::sync::OnceLock;
-    static ORDER: OnceLock<[u8; SCALAR_SIZE]> = OnceLock::new();
-    ORDER.get_or_init(|| BnWrapper::raw_to_bytes32(p256_order()))
-}
-
-/// Not constant-time (the `<` comparison short-circuits), but operates only on untrusted
-/// public input.
+/// Decode a canonical 32-byte big-endian scalar in `[0, order)` in constant time
+/// (with respect to the byte contents; `input.len()` is public).
 pub fn decode_scalar(input: &[u8]) -> (CtOption<BsslScalar>, &[u8]) {
     if input.len() < SCALAR_SIZE {
         return (CtOption::new(BsslScalar([0u8; SCALAR_SIZE]), Choice::from(0u8)), input);
@@ -843,7 +894,8 @@ pub fn decode_scalar(input: &[u8]) -> (CtOption<BsslScalar>, &[u8]) {
     let mut bytes = [0u8; SCALAR_SIZE];
     bytes.copy_from_slice(&input[..SCALAR_SIZE]);
 
-    let valid = Choice::from((bytes < *p256_order_bytes()) as u8);
+    let (_, borrow) = ct_sub_be32(&bytes, &P256_ORDER_BYTES);
+    let valid = Choice::from(borrow);
     (CtOption::new(BsslScalar(bytes), valid), &input[SCALAR_SIZE..])
 }
 
@@ -890,31 +942,21 @@ pub fn hash_to_point(msgs: &[&[u8]], dsts: &[&[u8]]) -> Result<BsslPoint, &'stat
 
 /// Hash to a scalar mod the P-256 order (RFC 9380 §5).
 ///
-/// **Inputs must be public** (e.g. Fiat-Shamir transcripts): reduction uses `BN_nnmod` (`BN_div`),
-/// which is not constant-time and produces a variable-width `BIGNUM`.
+/// Reduces the 48-byte `expand_message_xmd` output in constant time using fixed-width
+/// 4-word `BIGNUM` arithmetic (no `BN_nnmod` / `BN_div`). Input slice lengths remain public.
 pub fn hash_to_scalar(msgs: &[&[u8]], dsts: &[&[u8]]) -> Result<BsslScalar, &'static str> {
     // Implement hash-to-scalar per RFC 9380 §5:
     // 1. Concatenate messages and DSTs
     // 2. Use expand_message_xmd (SHA-256) to get 48 bytes
-    // 3. Interpret as big-endian integer, reduce mod order
+    // 3. Interpret as big-endian integer, reduce mod order without division
     let msg_cat: Vec<u8> = msgs.iter().flat_map(|m| m.iter().copied()).collect();
     let dst_cat: Vec<u8> = dsts.iter().flat_map(|d| d.iter().copied()).collect();
 
     // expand_message_xmd with SHA-256 producing 48 bytes (L = 48 for P-256)
     let uniform_bytes = expand_message_xmd_sha256(&msg_cat, &dst_cat, 48)?;
-
-    // Interpret as big-endian integer and reduce mod order
-    let bn = BnWrapper::from_bytes(&uniform_bytes);
-    let mut bn_r = BnWrapper::new();
-    let mut ctx = BnCtxWrapper::new();
-    // BN_nnmod computes non-negative remainder.
-    // SAFETY: bn_r, bn, p256_order(), and ctx are all valid pointers.
-    let rc = unsafe {
-        bssl_sys::BN_nnmod(bn_r.as_mut_ptr(), bn.as_ptr(), p256_order(), ctx.as_mut_ptr())
-    };
-    assert_eq!(rc, 1);
-    Ok(BsslScalar(bn_r.to_bytes32()))
-    // bn, bn_r, ctx freed automatically on drop.
+    let uniform_arr: [u8; 48] =
+        uniform_bytes.try_into().expect("expand_message_xmd returned 48 bytes");
+    Ok(BsslScalar(reduce_bytes48_mod_order(&uniform_arr)))
 }
 
 struct Sha256(bssl_sys::SHA256_CTX);
@@ -1352,8 +1394,7 @@ mod tests {
         assert_eq!(rest.len(), 3);
 
         // Valid length but >= order
-        let order_bytes = p256_order_bytes();
-        let (res, rest) = decode_scalar(order_bytes);
+        let (res, rest) = decode_scalar(&P256_ORDER_BYTES);
         assert!(!bool::from(res.is_some()));
         assert_eq!(rest.len(), 0);
 
@@ -1424,5 +1465,98 @@ mod tests {
                 assert!(bool::from(handle.join().unwrap().ct_eq(&expected)));
             }
         });
+    }
+
+    /// Recomputes `bytes mod p256_order()` via BoringSSL's `BN_nnmod` wrapper
+    /// (test-only reference oracle; not constant-time).
+    fn bssl_nnmod_bytes(bytes: &[u8]) -> [u8; SCALAR_SIZE] {
+        let bn = BnWrapper::from_bytes(bytes);
+        let mut bn_rem = BnWrapper::new();
+        let mut ctx = BnCtxWrapper::new();
+        // SAFETY: `bn_rem`, `bn`, `p256_order()`, and `ctx` are valid non-null pointers.
+        let rc = unsafe {
+            bssl_sys::BN_nnmod(bn_rem.as_mut_ptr(), bn.as_ptr(), p256_order(), ctx.as_mut_ptr())
+        };
+        assert_eq!(rc, 1);
+        bn_rem.to_bytes32()
+    }
+
+    #[test]
+    fn test_hardcoded_p256_constants_match_bssl() {
+        // Recompute the P-256 group order `n` directly from BoringSSL's `EC_GROUP`.
+        assert_eq!(P256_ORDER_BYTES, BnWrapper::raw_to_bytes32(p256_order()));
+
+        // Recompute `2^256 mod n` directly via BoringSSL's `BIGNUM` wrappers.
+        let mut two_pow_256 = [0u8; SCALAR_SIZE + 1];
+        two_pow_256[0] = 1;
+        assert_eq!(TWO_POW_256_MOD_P256_ORDER_BYTES, bssl_nnmod_bytes(&two_pow_256));
+    }
+
+    #[test]
+    fn test_scalar_conditional_select_and_decode_boundaries() {
+        let a = BsslScalar([0x11; SCALAR_SIZE]);
+        let b = BsslScalar([0xee; SCALAR_SIZE]);
+        assert_eq!(BsslScalar::conditional_select(&a, &b, Choice::from(0)).0, a.0);
+        assert_eq!(BsslScalar::conditional_select(&a, &b, Choice::from(1)).0, b.0);
+
+        let mut order_minus_1 = P256_ORDER_BYTES;
+        order_minus_1[SCALAR_SIZE - 1] -= 1;
+        let mut order_plus_1 = P256_ORDER_BYTES;
+        order_plus_1[SCALAR_SIZE - 1] += 1;
+        let mut high_lt = P256_ORDER_BYTES;
+        high_lt[0] -= 1;
+        let mut mid_gt = P256_ORDER_BYTES;
+        mid_gt[16] += 1;
+
+        for valid in [[0u8; SCALAR_SIZE], BsslScalar::ONE.0, high_lt, order_minus_1] {
+            let (opt, rem) = decode_scalar(&valid);
+            assert!(bool::from(opt.is_some()));
+            assert!(rem.is_empty());
+            assert_eq!(opt.unwrap().0, valid);
+        }
+        for invalid in [P256_ORDER_BYTES, order_plus_1, mid_gt, [0xff; SCALAR_SIZE]] {
+            let (opt, rem) = decode_scalar(&invalid);
+            assert!(!bool::from(opt.is_some()));
+            assert!(rem.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_reduce_bytes48_mod_order_boundaries() {
+        let mut order_48 = [0u8; 48];
+        order_48[16..].copy_from_slice(&P256_ORDER_BYTES);
+
+        let mut order_minus_1_48 = order_48;
+        order_minus_1_48[47] -= 1;
+        let mut expected_n_minus_1 = P256_ORDER_BYTES;
+        expected_n_minus_1[31] -= 1;
+
+        let mut max_u256_48 = [0u8; 48];
+        max_u256_48[16..].fill(0xff);
+
+        let mut two_pow_256 = [0u8; 48];
+        two_pow_256[15] = 1;
+
+        let mut alternating_48 = [0u8; 48];
+        for (i, byte) in alternating_48.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(37).wrapping_add(0x5a);
+        }
+
+        assert_eq!(reduce_bytes48_mod_order(&[0u8; 48]), [0u8; SCALAR_SIZE]);
+        assert_eq!(reduce_bytes48_mod_order(&order_48), [0u8; SCALAR_SIZE]);
+        assert_eq!(reduce_bytes48_mod_order(&order_minus_1_48), expected_n_minus_1);
+        assert_eq!(reduce_bytes48_mod_order(&two_pow_256), TWO_POW_256_MOD_P256_ORDER_BYTES);
+
+        for input in [
+            [0u8; 48],
+            order_48,
+            order_minus_1_48,
+            max_u256_48,
+            two_pow_256,
+            [0xff; 48],
+            alternating_48,
+        ] {
+            assert_eq!(reduce_bytes48_mod_order(&input), bssl_nnmod_bytes(&input));
+        }
     }
 }
