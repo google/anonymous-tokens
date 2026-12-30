@@ -119,6 +119,7 @@ const SCALAR_SIZE: usize = backend::SCALAR_SIZE;
 const POINT_SIZE: usize = backend::POINT_SIZE;
 const DECODING_ERROR: &'static str = "decoding failed";
 const INPUT_TOO_SHORT: &'static str = "input is too short";
+const INVALID_N_BUCKETS: &'static str = "Number of buckets must be greater than 0";
 
 // Helper to encode a Scalar and append it to a byte vector.
 fn encode_scalar(scalar: &Scalar, out: &mut Vec<u8>) {
@@ -732,7 +733,7 @@ impl<B: AthmBackend> GenericParams<B> {
     /// Create new protocol parameters (generic over backend).
     pub fn new_generic(n_buckets: u8, deployment_id: Vec<u8>) -> Result<Self, &'static str> {
         if n_buckets == 0 {
-            return Err("Number of buckets must be greater than 0");
+            return Err(INVALID_N_BUCKETS);
         }
         if deployment_id.len() > 255 {
             return Err("Deployment ID must be less than 256 bytes");
@@ -770,6 +771,9 @@ impl<B: AthmBackend> GenericParams<B> {
             return Err(INPUT_TOO_SHORT);
         }
         let (n_buckets, input) = (input[0], &input[1..]);
+        if n_buckets == 0 {
+            return Err(INVALID_N_BUCKETS);
+        }
         let (big_g, input) = B::decode_point(input);
         let (big_h, input) = B::decode_point(input);
         let is_some = big_g.is_some() & big_h.is_some();
@@ -1097,6 +1101,11 @@ pub fn verify_issuance_proof_generic<B: AthmBackend>(
     params: &GenericParams<B>,
 ) -> bool {
     let proof = &response.issuance_proof;
+    if proof.a_vec.len() != params.n_buckets as usize
+        || proof.e_vec.len() != params.n_buckets as usize
+    {
+        return false;
+    }
     let big_u = &response.big_u;
     let big_v = &response.big_v;
     let ts = &response.ts;
@@ -1277,6 +1286,29 @@ mod tests {
         let result = Params::decode(&buf[..buf.len() - 1]);
         assert!(result.is_err());
         assert_eq!(result.err().unwrap(), INPUT_TOO_SHORT);
+    }
+
+    #[test]
+    fn test_params_decode_rejects_zero_buckets() {
+        let params = gen_test_params();
+        let mut buf = vec![];
+        params.encode(&mut buf);
+        buf[0] = 0;
+        let result = Params::decode(&buf);
+        assert_eq!(result.err(), Some(INVALID_N_BUCKETS));
+    }
+
+    #[test]
+    fn test_oversize_dst_deployment_id_end_to_end() {
+        for dep_len in [211usize, 255usize] {
+            let deployment_id = vec![b'x'; dep_len];
+            let params = Params::new(DEFAULT_N_BUCKETS, deployment_id).unwrap();
+            let (sk, pk, pk_proof) = key_gen(&params);
+            let (ctx, req) = token_request(&pk, &pk_proof, &params).unwrap();
+            let resp = token_response(&sk, &pk, &req, 2, &params).unwrap();
+            let token = finalize_token(&ctx, &pk, &req, &resp, &params).unwrap();
+            assert_eq!(verify_token(&sk, &token, &params).unwrap(), 2);
+        }
     }
 
     #[test]
@@ -1469,6 +1501,42 @@ mod tests {
             &tampered_response2,
             &params
         ));
+
+        // Mismatched n_buckets (proof vectors shorter or longer than params.n_buckets) must
+        // return false rather than panicking on out-of-bounds indexing.
+        let larger_params = Params::new(DEFAULT_N_BUCKETS + 2, TEST_DEPLOYMENT_ID.into()).unwrap();
+        assert!(!verify_issuance_proof(
+            &server_public_key,
+            &token_req.big_t,
+            &response,
+            &larger_params
+        ));
+
+        let smaller_params = Params::new(DEFAULT_N_BUCKETS - 1, TEST_DEPLOYMENT_ID.into()).unwrap();
+        assert!(!verify_issuance_proof(
+            &server_public_key,
+            &token_req.big_t,
+            &response,
+            &smaller_params
+        ));
+
+        let mut short_a = response.clone();
+        short_a.issuance_proof.a_vec.pop();
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &short_a, &params));
+
+        let mut short_e = response.clone();
+        short_e.issuance_proof.e_vec.pop();
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &short_e, &params));
+
+        // Over-long vectors under the same `params` (pushing `0` onto `e_vec` leaves the
+        // challenge sum unchanged, so only the explicit length guard rejects the proof).
+        let mut long_a = response.clone();
+        long_a.issuance_proof.a_vec.push(test_scalar_one());
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &long_a, &params));
+
+        let mut long_e = response.clone();
+        long_e.issuance_proof.e_vec.push(test_scalar_zero());
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &long_e, &params));
     }
 
     #[test]
