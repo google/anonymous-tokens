@@ -63,6 +63,25 @@ fn ct_sub_be32(a: &[u8; SCALAR_SIZE], b: &[u8; SCALAR_SIZE]) -> ([u8; SCALAR_SIZ
     (out, borrow as u8)
 }
 
+/// Constant-time selection between two 32-byte arrays (`choice == 0` -> `a`, `choice == 1` -> `b`).
+///
+/// Computes the all-zeros / all-ones byte mask with `wrapping_sub` rather than
+/// `u8::conditional_select`: `subtle` 2.6.1 uses checked unary negation on
+/// `choice.unwrap_u8() as i8`, which emits a branch to `panic_const_neg_overflow` under
+/// `-Coverflow-checks=yes`.
+fn ct_select_bytes32(
+    a: &[u8; SCALAR_SIZE],
+    b: &[u8; SCALAR_SIZE],
+    choice: Choice,
+) -> [u8; SCALAR_SIZE] {
+    let mask = 0u8.wrapping_sub(choice.unwrap_u8());
+    let mut res = [0u8; SCALAR_SIZE];
+    for i in 0..SCALAR_SIZE {
+        res[i] = a[i] ^ (mask & (a[i] ^ b[i]));
+    }
+    res
+}
+
 /// Constant-time reduction of a 48-byte big-endian unsigned integer modulo the P-256 order `n`.
 ///
 /// Splits `bytes = hi * 2^256 + lo` with `0 <= hi < 2^128 < n` and `0 <= lo < 2^256 < 2 * n`,
@@ -74,20 +93,24 @@ fn reduce_bytes48_mod_order(bytes: &[u8; 48]) -> [u8; SCALAR_SIZE] {
     hi[16..].copy_from_slice(&bytes[..16]);
     let mut lo = [0u8; SCALAR_SIZE];
     lo.copy_from_slice(&bytes[16..]);
-    let (lo_minus_n, borrow) = ct_sub_be32(&lo, &P256_ORDER_BYTES);
-    let lo_red = BsslScalar::conditional_select(
-        &BsslScalar(lo_minus_n),
-        &BsslScalar(lo),
-        Choice::from(borrow),
-    );
-    (BsslScalar(hi) * BsslScalar(TWO_POW_256_MOD_P256_ORDER_BYTES) + lo_red).0
+    let (mut lo_minus_n, borrow) = ct_sub_be32(&lo, &P256_ORDER_BYTES);
+    // Select on raw bytes before constructing `BsslScalar` so no unreduced scalar is ever formed.
+    let mut lo_red = BsslScalar(ct_select_bytes32(&lo_minus_n, &lo, Choice::from(borrow)));
+    let mut hi_scalar = BsslScalar(hi);
+    let res = (hi_scalar * BsslScalar(TWO_POW_256_MOD_P256_ORDER_BYTES) + lo_red).0;
+    hi.zeroize();
+    lo.zeroize();
+    lo_minus_n.zeroize();
+    lo_red.zeroize();
+    hi_scalar.zeroize();
+    res
 }
 
 // ---------------------------------------------------------------------------
 // RAII wrappers for BoringSSL types
 // ---------------------------------------------------------------------------
 
-/// Owns a `BIGNUM` through `NonNull` and frees it on drop via `BN_free`.
+/// Owns a `BIGNUM` through `NonNull` and frees it on drop via `BN_clear_free`.
 // Safety invariant: `.0` is a non-null, properly aligned, live, initialized, exclusively owned
 // `BIGNUM` allocated by `BN_new` and not yet freed.
 struct BnWrapper(NonNull<bssl_sys::BIGNUM>);
@@ -143,8 +166,40 @@ impl BnWrapper {
 
 impl Drop for BnWrapper {
     fn drop(&mut self) {
-        // SAFETY: self.0 was allocated by BN_new/BN_bin2bn and is a valid non-null pointer.
-        unsafe { bssl_sys::BN_free(self.0.as_ptr()) };
+        // SAFETY: By `BnWrapper`'s safety invariant, `self.0` is a non-null, aligned, live,
+        // exclusively owned `BIGNUM` allocated by `BN_new` and not yet freed; freed once here via
+        // `BN_clear_free` (which documents erasing and freeing `BIGNUM` data).
+        unsafe { bssl_sys::BN_clear_free(self.0.as_ptr()) };
+    }
+}
+
+/// Scoped `!Send + !Sync` guard isolating BoringSSL's thread-local error queue.
+///
+/// Marks the current top error on construction (`ERR_set_mark`) and pops any errors pushed during
+/// its lifetime back to that mark on drop (`ERR_pop_to_mark`), preserving unmarked caller errors
+/// (subject to BoringSSL's 16-entry ring buffer eviction if the queue is already full). If the
+/// queue is empty on construction, `ERR_set_mark` returns 0 and `ERR_pop_to_mark` clears only
+/// errors pushed within this scope.
+///
+/// Limitation: BoringSSL's public `err.h` stores a single mark bit per error entry rather than a
+/// nesting counter (and `ERR_save_state` is internal C++ only), so if a caller already set a mark
+/// on the top error before entering this scope, `ERR_pop_to_mark` will clear that mark bit.
+struct ErrMarkGuard(core::marker::PhantomData<*mut ()>);
+
+impl ErrMarkGuard {
+    fn new() -> Self {
+        // SAFETY: `ERR_set_mark` operates only on BoringSSL's thread-local error queue and has no
+        // pointer preconditions.
+        let _ = unsafe { bssl_sys::ERR_set_mark() };
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl Drop for ErrMarkGuard {
+    fn drop(&mut self) {
+        // SAFETY: `ERR_pop_to_mark` operates only on BoringSSL's thread-local error queue and has
+        // no pointer preconditions.
+        let _ = unsafe { bssl_sys::ERR_pop_to_mark() };
     }
 }
 
@@ -330,8 +385,17 @@ fn bn_mod_mul_mont(a: &[u8; SCALAR_SIZE], b: &[u8; SCALAR_SIZE]) -> [u8; SCALAR_
 // BsslScalar – a SCALAR_SIZE-byte big-endian scalar mod P-256 order
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Zeroize, Default, PartialEq, Eq)]
-pub struct BsslScalar(pub [u8; SCALAR_SIZE]);
+/// Canonical big-endian scalar in `[0, P256_ORDER)`.
+// Invariant: `.0` is strictly less than `P256_ORDER_BYTES` for every constructed `BsslScalar`
+// (enforced by keeping the tuple field private and reducing/masking raw bytes before wrapping).
+#[derive(Clone, Copy, Zeroize, Default)]
+pub struct BsslScalar([u8; SCALAR_SIZE]);
+
+impl core::fmt::Debug for BsslScalar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("BsslScalar(..)")
+    }
+}
 
 impl BsslScalar {
     pub const ZERO: BsslScalar = BsslScalar([0u8; SCALAR_SIZE]);
@@ -351,15 +415,17 @@ impl BsslScalar {
 
     /// Constant-time modular inversion (`a^{order-2} mod order`). Returns `None` if `self` is zero.
     ///
-    /// `BN_mod_exp_mont` treats the base as secret and the exponent as public (safe here since
-    /// `order - 2` is constant).
+    /// Uses `BN_mod_exp_mont_consttime` as defense-in-depth (treating base, exponent, and modulus
+    /// as secret, even though `order - 2` is public).
     pub fn invert(&self) -> CtOption<BsslScalar> {
         // Always perform the inversion to avoid leaking whether self is zero.
         let is_nonzero = !self.is_zero();
-        // Use 1 as a fallback input so the exponentiation always succeeds.
-        let safe_input = BsslScalar::conditional_select(&BsslScalar::ONE, self, is_nonzero);
+        // Use 1 as a fallback input so the exponentiation always succeeds and satisfies
+        // `0 <= a < order`.
+        let mut safe_input = BsslScalar::conditional_select(&BsslScalar::ONE, self, is_nonzero);
 
         let bn_a = BnWrapper::from_bytes(&safe_input.0);
+        safe_input.zeroize();
         let bn_exp = BnWrapper::from_bytes(p256_order_minus_2());
         let mut bn_r = BnWrapper::new();
         let mut ctx = BnCtxWrapper::new();
@@ -367,11 +433,13 @@ impl BsslScalar {
 
         // Compute safe_input^{order-2} mod order.
         //
-        // SAFETY: All pointers are valid. bn_a is in [0, order) as required by
-        // BN_mod_exp_mont (see https://boringssl.googlesource.com/boringssl/+/8aacd0c97fb1f06c8d10e0a6ab034cd4c4d102b4/include/openssl/bn.h?pli=1#815).
-        // BN_mod_exp_mont treats the base (bn_a) as secret.
+        // SAFETY: `bn_r` and `ctx` are exclusively owned, live, aligned BoringSSL objects; `bn_a`,
+        // `bn_exp`, `p256_order()`, and `mont` (built for `p256_order()`) are valid read-only
+        // pointers. By `BsslScalar`'s `< P256_ORDER_BYTES` invariant and the `ONE` fallback, `bn_a`
+        // is in `[1, order)` (an out-of-range input would return `rc == 0` and panic below, not
+        // cause UB).
         let rc = unsafe {
-            bssl_sys::BN_mod_exp_mont(
+            bssl_sys::BN_mod_exp_mont_consttime(
                 bn_r.as_mut_ptr(),
                 bn_a.as_ptr(),
                 bn_exp.as_ptr(),
@@ -384,7 +452,7 @@ impl BsslScalar {
 
         let result = bn_r.to_bytes32();
         CtOption::new(BsslScalar(result), is_nonzero)
-        // bn_a, bn_exp, bn_r, ctx freed automatically on drop.
+        // `bn_a`, `bn_exp`, `bn_r` are erased/freed via `BN_clear_free`; `ctx` via `BN_CTX_free`.
     }
 }
 
@@ -451,16 +519,7 @@ impl<'a> core::iter::Sum<&'a BsslScalar> for BsslScalar {
 
 impl ConditionallySelectable for BsslScalar {
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        // Compute the all-zeros / all-ones byte mask with `wrapping_sub` rather than
-        // `u8::conditional_select`: `subtle` 2.6.1 uses checked unary negation on
-        // `choice.unwrap_u8() as i8`, which emits a branch to `panic_const_neg_overflow`
-        // under `-Coverflow-checks=yes`.
-        let mask = 0u8.wrapping_sub(choice.unwrap_u8());
-        let mut res = [0u8; SCALAR_SIZE];
-        for i in 0..SCALAR_SIZE {
-            res[i] = a.0[i] ^ (mask & (a.0[i] ^ b.0[i]));
-        }
-        BsslScalar(res)
+        BsslScalar(ct_select_bytes32(&a.0, &b.0, choice))
     }
 }
 
@@ -469,6 +528,14 @@ impl ConstantTimeEq for BsslScalar {
         self.0.ct_eq(&other.0)
     }
 }
+
+impl PartialEq for BsslScalar {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.ct_eq(other))
+    }
+}
+
+impl Eq for BsslScalar {}
 
 // ---------------------------------------------------------------------------
 // BsslPoint – an owned BoringSSL EC_POINT on P-256
@@ -852,6 +919,7 @@ pub fn decode_point(input: &[u8]) -> (CtOption<BsslPoint>, &[u8]) {
         return (CtOption::new(BsslPoint::identity(), Choice::from(1u8)), &input[POINT_SIZE..]);
     }
 
+    let _err_guard = ErrMarkGuard::new();
     let group = p256_group();
     let mut pt = BsslPoint::new();
     // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s safety
@@ -868,10 +936,8 @@ pub fn decode_point(input: &[u8]) -> (CtOption<BsslPoint>, &[u8]) {
         )
     };
     if r != 1 {
-        // If oct2point fails, it leaves errors on the queue. Clear them and reset pt to identity.
-        // SAFETY: `ERR_clear_error` clears BoringSSL's thread-local error queue and has no
-        // pointer preconditions.
-        unsafe { bssl_sys::ERR_clear_error() };
+        // `_err_guard` pops any BoringSSL errors pushed by `EC_POINT_oct2point` on drop (see
+        // `ErrMarkGuard` for single-bit mark and ring-buffer limits). Reset `pt` to identity.
         // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s
         // safety invariant, `pt.as_mut_ptr()` is a non-null, aligned, live, exclusively owned
         // `EC_POINT` allocated on `group` (failed `EC_POINT_oct2point` leaves `pt` live).
@@ -883,18 +949,27 @@ pub fn decode_point(input: &[u8]) -> (CtOption<BsslPoint>, &[u8]) {
     (CtOption::new(pt, valid), &input[POINT_SIZE..])
 }
 
+/// Validates that `bytes < P256_ORDER_BYTES` in constant time and masks invalid inputs to
+/// `BsslScalar::ZERO` before constructing `BsslScalar`.
+fn decode_scalar_checked(bytes: &[u8; SCALAR_SIZE]) -> (BsslScalar, Choice) {
+    let (_, borrow) = ct_sub_be32(bytes, &P256_ORDER_BYTES);
+    let valid = Choice::from(borrow);
+    let masked = ct_select_bytes32(&[0u8; SCALAR_SIZE], bytes, valid);
+    (BsslScalar(masked), valid)
+}
+
 /// Decode a canonical 32-byte big-endian scalar in `[0, order)` in constant time
 /// (with respect to the byte contents; `input.len()` is public).
 pub fn decode_scalar(input: &[u8]) -> (CtOption<BsslScalar>, &[u8]) {
     if input.len() < SCALAR_SIZE {
-        return (CtOption::new(BsslScalar([0u8; SCALAR_SIZE]), Choice::from(0u8)), input);
+        return (CtOption::new(BsslScalar::ZERO, Choice::from(0u8)), input);
     }
     let mut bytes = [0u8; SCALAR_SIZE];
     bytes.copy_from_slice(&input[..SCALAR_SIZE]);
 
-    let (_, borrow) = ct_sub_be32(&bytes, &P256_ORDER_BYTES);
-    let valid = Choice::from(borrow);
-    (CtOption::new(BsslScalar(bytes), valid), &input[SCALAR_SIZE..])
+    let (scalar, valid) = decode_scalar_checked(&bytes);
+    bytes.zeroize();
+    (CtOption::new(scalar, valid), &input[SCALAR_SIZE..])
 }
 
 pub fn encode_point(point: &BsslPoint, out: &mut Vec<u8>) {
@@ -913,6 +988,7 @@ pub fn hash_to_point(msgs: &[&[u8]], dsts: &[&[u8]]) -> Result<BsslPoint, &'stat
     let msg_cat: Vec<u8> = msgs.iter().flat_map(|m| m.iter().copied()).collect();
     let dst_cat: Vec<u8> = dsts.iter().flat_map(|d| d.iter().copied()).collect();
 
+    let _err_guard = ErrMarkGuard::new();
     let group = p256_group();
     let mut pt = BsslPoint::new();
     // SAFETY: `group` is the process-static immutable P-256 `EC_GROUP`. By `BsslPoint`'s safety
@@ -991,7 +1067,21 @@ impl Sha256 {
     }
 }
 
-/// expand_message_xmd using SHA-256, per RFC 9380 §5.3.1.
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        // SAFETY: `core::ptr::addr_of_mut!(self.0)` points to an exclusively owned, aligned
+        // `SHA256_CTX` (plain C POD for which all-zeros is a valid bit pattern, and nothing reads
+        // `self.0` after `drop`); `OPENSSL_cleanse` wipes `size_of::<SHA256_CTX>()` bytes.
+        unsafe {
+            bssl_sys::OPENSSL_cleanse(
+                core::ptr::addr_of_mut!(self.0).cast::<core::ffi::c_void>(),
+                core::mem::size_of::<bssl_sys::SHA256_CTX>(),
+            );
+        }
+    }
+}
+
+/// expand_message_xmd using SHA-256, per RFC 9380 §5.3.1 (and §5.3.3 for DST > 255 bytes).
 fn expand_message_xmd_sha256(
     msg: &[u8],
     dst: &[u8],
@@ -999,12 +1089,28 @@ fn expand_message_xmd_sha256(
 ) -> Result<Vec<u8>, &'static str> {
     let b_in_bytes = 32usize; // SHA-256 output length
     let s_in_bytes = 64usize; // SHA-256 block length
-    let ell = (len_in_bytes + b_in_bytes - 1) / b_in_bytes;
-    if ell > 255 || len_in_bytes > 65535 || dst.len() > 255 {
+    if len_in_bytes == 0 || dst.is_empty() {
+        return Err("expand_message_xmd: invalid parameters");
+    }
+    let ell = len_in_bytes.div_ceil(b_in_bytes);
+    if ell > 255 {
         return Err("expand_message_xmd: invalid parameters");
     }
 
-    let dst_prime: Vec<u8> = dst.iter().copied().chain(std::iter::once(dst.len() as u8)).collect();
+    // RFC 9380 §5.3.3: hash DSTs longer than 255 bytes with "H2C-OVERSIZE-DST-".
+    let hashed_dst: [u8; 32];
+    let effective_dst: &[u8] = if dst.len() > 255 {
+        let mut h = Sha256::new();
+        h.update(b"H2C-OVERSIZE-DST-");
+        h.update(dst);
+        hashed_dst = h.finalize();
+        &hashed_dst
+    } else {
+        dst
+    };
+
+    let dst_prime: Vec<u8> =
+        effective_dst.iter().copied().chain(std::iter::once(effective_dst.len() as u8)).collect();
     let z_pad = vec![0u8; s_in_bytes];
     let l_i_b_str = (len_in_bytes as u16).to_be_bytes();
 
@@ -1054,12 +1160,14 @@ pub fn random_scalar() -> BsslScalar {
 
 /// Sample a uniformly random scalar in `[1, order)`.
 pub fn random_non_zero_scalar() -> BsslScalar {
-    loop {
-        let s = random_scalar();
-        if !bool::from(s.is_zero()) {
-            return s;
-        }
-    }
+    let order = p256_order();
+    let mut bn = BnWrapper::new();
+    // SAFETY: `bn.as_mut_ptr()` is a live, exclusively owned `BIGNUM` and `order` is the
+    // process-static P-256 group order (`> 1`), so `BN_rand_range_ex` samples uniformly in
+    // `[1, order)`.
+    let rc = unsafe { bssl_sys::BN_rand_range_ex(bn.as_mut_ptr(), 1, order) };
+    assert_eq!(rc, 1);
+    BsslScalar(bn.to_bytes32())
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,10 +1464,52 @@ mod tests {
     }
 
     #[test]
+    fn test_expand_message_xmd_boundaries_and_oversize_dst() {
+        assert!(expand_message_xmd_sha256(b"msg", b"", 48).is_err());
+        assert!(expand_message_xmd_sha256(b"msg", b"DST", 0).is_err());
+        assert_eq!(expand_message_xmd_sha256(b"msg", b"DST", 8160).unwrap().len(), 8160);
+        assert!(expand_message_xmd_sha256(b"msg", b"DST", 8161).is_err());
+        assert!(expand_message_xmd_sha256(b"msg", b"DST", usize::MAX).is_err());
+
+        // 255 bytes is the maximum unhashed DST length.
+        let dst_255 = vec![b'a'; 255];
+        assert_eq!(expand_message_xmd_sha256(b"msg", &dst_255, 48).unwrap().len(), 48);
+
+        // RFC 9380 Appendix K.1 long-DST expand_message_xmd (SHA-256) known-answer vectors.
+        const LONG_DST: &[u8] = b"QUUX-V01-CS02-with-expander-SHA256-128-long-DST-1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111";
+        assert_eq!(
+            expand_message_xmd_sha256(b"", LONG_DST, 32).unwrap(),
+            hex!("e8dc0c8b686b7ef2074086fbdd2f30e3f8bfbd3bdf177f73f04b97ce618a3ed3"),
+        );
+        assert_eq!(
+            expand_message_xmd_sha256(b"abc", LONG_DST, 32).unwrap(),
+            hex!("52dbf4f36cf560fca57dedec2ad924ee9c266341d8f3d6afe5171733b16bbb12"),
+        );
+        assert_eq!(
+            expand_message_xmd_sha256(b"abc", LONG_DST, 128).unwrap(),
+            hex!(
+                "1a30a5e36fbdb87077552b9d18b9f0aee16e80181d5b951d0471d55b66684914"
+                "aef87dbb3626eaabf5ded8cd0686567e503853e5c84c259ba0efc37f71c839da"
+                "2129fe81afdaec7fbdc0ccd4c794727a17c0d20ff0ea55e1389d6982d1241cb8"
+                "d165762dbc39fb0cee4474d2cbbd468a835ae5b2f20e4f959f56ab24cd6fe267"
+            ),
+        );
+
+        let dst_302 = vec![b'c'; 302];
+        assert!(hash_to_scalar(&[b"msg"], &[&dst_302]).is_ok());
+    }
+
+    #[test]
     fn test_random_scalar() {
         let s1 = random_scalar();
         let s2 = random_scalar();
         assert!(!bool::from(s1.ct_eq(&s2)));
+        for _ in 0..16 {
+            let nz = random_non_zero_scalar();
+            assert!(!bool::from(nz.is_zero()));
+            let (_, borrow) = ct_sub_be32(&nz.0, &P256_ORDER_BYTES);
+            assert_eq!(borrow, 1);
+        }
     }
 
     #[test]
@@ -1421,6 +1571,127 @@ mod tests {
         let (res, rest) = decode_point(&bad_point_2);
         assert!(!bool::from(res.is_some()));
         assert_eq!(rest.len(), 0);
+    }
+
+    #[test]
+    fn test_error_queue_isolation_per_operation() {
+        fn push_sentinel() -> u32 {
+            // SAFETY: `ERR_clear_error`, `ERR_put_error`, and `ERR_peek_error` operate only on
+            // BoringSSL's thread-local error queue; filename is a static NUL-terminated string.
+            unsafe {
+                bssl_sys::ERR_clear_error();
+                bssl_sys::ERR_put_error(
+                    bssl_sys::ERR_LIB_USER as core::ffi::c_int,
+                    0,
+                    42,
+                    b"boringssl_test\0".as_ptr().cast::<core::ffi::c_char>(),
+                    1,
+                );
+                let sentinel = bssl_sys::ERR_peek_error();
+                assert_ne!(sentinel, 0);
+                sentinel
+            }
+        }
+
+        fn assert_only_sentinel(sentinel: u32) {
+            // SAFETY: `ERR_get_error` operates only on BoringSSL's thread-local error queue.
+            unsafe {
+                assert_eq!(bssl_sys::ERR_get_error(), sentinel);
+                assert_eq!(bssl_sys::ERR_get_error(), 0);
+            }
+        }
+
+        // Construct an off-curve compressed point with `0x02` prefix and `x < p`.
+        let mut off_curve = [0u8; POINT_SIZE];
+        off_curve[0] = 0x02;
+        for candidate in 1u8..=255 {
+            off_curve[POINT_SIZE - 1] = candidate;
+            if !bool::from(decode_point(&off_curve).0.is_some()) {
+                break;
+            }
+        }
+        assert!(!bool::from(decode_point(&off_curve).0.is_some()));
+
+        let valid_compressed_03 = point_generator().to_bytes33();
+        let valid_compressed_02 = (-point_generator()).to_bytes33();
+        assert_eq!(valid_compressed_03[0], 0x03);
+        assert_eq!(valid_compressed_02[0], 0x02);
+        let invalid_form = [0xFFu8; POINT_SIZE];
+        let mut x_ge_p = [0xFFu8; POINT_SIZE];
+        x_ge_p[0] = 0x02;
+
+        // Positive controls: verify unguarded BoringSSL calls actually push errors on every
+        // failing test input so our isolation assertions below are non-vacuous.
+        for failing_point in [invalid_form, x_ge_p, off_curve] {
+            let mut pt = BsslPoint::new();
+            // SAFETY: Valid thread-local error queue and valid `EC_POINT` / input slice.
+            unsafe {
+                bssl_sys::ERR_clear_error();
+                let rc = bssl_sys::EC_POINT_oct2point(
+                    p256_group(),
+                    pt.as_mut_ptr(),
+                    failing_point.as_ptr(),
+                    POINT_SIZE,
+                    null_mut(),
+                );
+                assert_eq!(rc, 0);
+                assert_ne!(bssl_sys::ERR_peek_error(), 0);
+                bssl_sys::ERR_clear_error();
+            }
+        }
+        {
+            let mut pt = BsslPoint::new();
+            let empty_dst = b"";
+            let msg = b"msg";
+            // SAFETY: Valid thread-local error queue and valid `EC_POINT` / slices.
+            unsafe {
+                bssl_sys::ERR_clear_error();
+                let rc = bssl_sys::EC_hash_to_curve_p256_xmd_sha256_sswu(
+                    p256_group(),
+                    pt.as_mut_ptr(),
+                    empty_dst.as_ptr(),
+                    0,
+                    msg.as_ptr(),
+                    msg.len(),
+                );
+                assert_eq!(rc, 0);
+                assert_ne!(bssl_sys::ERR_peek_error(), 0);
+                bssl_sys::ERR_clear_error();
+            }
+        }
+
+        // Test each operation independently from both an empty queue and an unmarked sentinel.
+        let decode_cases: [(&[u8], bool); 5] = [
+            (&valid_compressed_03, true),
+            (&valid_compressed_02, true),
+            (&invalid_form, false),
+            (&x_ge_p, false),
+            (&off_curve, false),
+        ];
+        for (input, expect_ok) in decode_cases {
+            // SAFETY: Thread-local error queue calls with no pointer preconditions.
+            unsafe { bssl_sys::ERR_clear_error() };
+            let (res, _) = decode_point(input);
+            assert_eq!(bool::from(res.is_some()), expect_ok);
+            // SAFETY: `ERR_peek_error` has no pointer preconditions.
+            assert_eq!(unsafe { bssl_sys::ERR_peek_error() }, 0);
+
+            let sentinel = push_sentinel();
+            let (res, _) = decode_point(input);
+            assert_eq!(bool::from(res.is_some()), expect_ok);
+            assert_only_sentinel(sentinel);
+        }
+
+        // Separate check for `hash_to_point` failure (empty DST).
+        // SAFETY: `ERR_clear_error` has no pointer preconditions.
+        unsafe { bssl_sys::ERR_clear_error() };
+        assert!(hash_to_point(&[b"msg"], &[b""]).is_err());
+        // SAFETY: `ERR_peek_error` has no pointer preconditions.
+        assert_eq!(unsafe { bssl_sys::ERR_peek_error() }, 0);
+
+        let sentinel = push_sentinel();
+        assert!(hash_to_point(&[b"msg"], &[b""]).is_err());
+        assert_only_sentinel(sentinel);
     }
 
     #[test]
@@ -1494,6 +1765,7 @@ mod tests {
     fn test_scalar_conditional_select_and_decode_boundaries() {
         let a = BsslScalar([0x11; SCALAR_SIZE]);
         let b = BsslScalar([0xee; SCALAR_SIZE]);
+        assert_eq!(format!("{a:?}"), "BsslScalar(..)");
         assert_eq!(BsslScalar::conditional_select(&a, &b, Choice::from(0)).0, a.0);
         assert_eq!(BsslScalar::conditional_select(&a, &b, Choice::from(1)).0, b.0);
 
@@ -1507,12 +1779,22 @@ mod tests {
         mid_gt[16] += 1;
 
         for valid in [[0u8; SCALAR_SIZE], BsslScalar::ONE.0, high_lt, order_minus_1] {
+            let (scalar, is_valid) = decode_scalar_checked(&valid);
+            assert!(bool::from(is_valid));
+            assert_eq!(scalar.0, valid);
+
             let (opt, rem) = decode_scalar(&valid);
             assert!(bool::from(opt.is_some()));
             assert!(rem.is_empty());
             assert_eq!(opt.unwrap().0, valid);
         }
         for invalid in [P256_ORDER_BYTES, order_plus_1, mid_gt, [0xff; SCALAR_SIZE]] {
+            // Test `decode_scalar_checked` directly rather than via `CtOption::map` (which
+            // substitutes `Default::default()` on `None`) so removing the mask fails this test.
+            let (scalar, is_valid) = decode_scalar_checked(&invalid);
+            assert!(!bool::from(is_valid));
+            assert_eq!(scalar.0, BsslScalar::ZERO.0);
+
             let (opt, rem) = decode_scalar(&invalid);
             assert!(!bool::from(opt.is_some()));
             assert!(rem.is_empty());

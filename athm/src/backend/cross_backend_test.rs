@@ -158,6 +158,47 @@ mod cross_backend_tests {
         );
     }
 
+    #[test]
+    fn test_oversize_dst_parity() {
+        let dst_255 = vec![b'a'; 255];
+        let dst_256 = vec![b'b'; 256];
+        let chunk_128 = vec![b'm'; 128];
+        let chunk_127 = vec![b'n'; 127];
+        // Multi-chunk ATHM DST where every chunk is <= 255 bytes but the total exceeds 255.
+        let mut mid_ctx = b"ATHMV1-P256-4-".to_vec();
+        mid_ctx.extend_from_slice(&vec![b'y'; 220]);
+        let mut long_ctx = b"ATHMV1-P256-255-".to_vec();
+        long_ctx.extend_from_slice(&vec![b'x'; 255]);
+
+        let cases: Vec<(&[&[u8]], Vec<&[u8]>)> = vec![
+            (&[b"msg"], vec![&dst_255]),
+            (&[b"msg"], vec![&dst_256]),
+            // Multi-chunk total == 255 and == 256 with each chunk <= 255.
+            (&[b"msg"], vec![&chunk_128, &chunk_127]),
+            (&[b"msg"], vec![&chunk_128, &chunk_128]),
+            (&[b"msg"], vec![b"HashToScalar-", &mid_ctx, b"TokenResponseProof"]),
+            (&[b"msg"], vec![b"HashToGroup-", &mid_ctx, b"generatorH"]),
+            (&[b"msg"], vec![b"HashToScalar-", &long_ctx, b"TokenResponseProof"]),
+            (&[b"msg"], vec![b"HashToGroup-", &long_ctx, b"generatorH"]),
+        ];
+
+        for (msgs, dsts) in &cases {
+            let rc_s = RustCryptoBackend::hash_to_scalar(msgs, dsts).unwrap();
+            let bssl_s = BoringSslBackend::hash_to_scalar(msgs, dsts).unwrap();
+            assert_eq!(rc_scalar_bytes(&rc_s), bssl_scalar_bytes(&bssl_s));
+
+            let rc_p = RustCryptoBackend::hash_to_point(msgs, dsts).unwrap();
+            let bssl_p = BoringSslBackend::hash_to_point(msgs, dsts).unwrap();
+            assert_eq!(rc_point_bytes(&rc_p), bssl_point_bytes(&bssl_p));
+        }
+
+        // Empty DST must fail on both backends for scalar and point hashing.
+        assert!(RustCryptoBackend::hash_to_scalar(&[b"msg"], &[b""]).is_err());
+        assert!(BoringSslBackend::hash_to_scalar(&[b"msg"], &[b""]).is_err());
+        assert!(RustCryptoBackend::hash_to_point(&[b"msg"], &[b""]).is_err());
+        assert!(BoringSslBackend::hash_to_point(&[b"msg"], &[b""]).is_err());
+    }
+
     // -----------------------------------------------------------------------
     // Tests: sha256
     // -----------------------------------------------------------------------

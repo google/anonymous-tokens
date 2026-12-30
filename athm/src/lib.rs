@@ -62,7 +62,7 @@ pub(crate) mod backend;
 
 use backend::{AthmBackend, DefaultBackend, Point as ProjectivePoint, Scalar};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A transcript for Fiat-Shamir transform
 ///
@@ -119,6 +119,7 @@ const SCALAR_SIZE: usize = backend::SCALAR_SIZE;
 const POINT_SIZE: usize = backend::POINT_SIZE;
 const DECODING_ERROR: &'static str = "decoding failed";
 const INPUT_TOO_SHORT: &'static str = "input is too short";
+const INVALID_N_BUCKETS: &'static str = "Number of buckets must be greater than 0";
 
 // Helper to encode a Scalar and append it to a byte vector.
 fn encode_scalar(scalar: &Scalar, out: &mut Vec<u8>) {
@@ -196,13 +197,19 @@ impl Decodable for ProjectivePoint {
 ///
 /// Secret values the server uses to embed and recover hidden metadata.
 /// Automatically zeroed on drop for security.
-#[derive(Clone, Debug, Zeroize)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct GenericPrivateKey<B: AthmBackend> {
     pub x: B::Scalar,
     pub y: B::Scalar,
     pub z: B::Scalar,
     pub r_x: B::Scalar,
     pub r_y: B::Scalar,
+}
+
+impl<B: AthmBackend> core::fmt::Debug for GenericPrivateKey<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GenericPrivateKey").finish_non_exhaustive()
+    }
 }
 
 /// Private key using the default backend.
@@ -379,11 +386,17 @@ impl Decodable for PublicKeyProof {
 /// Client's context for a token request
 ///
 /// Secret values the client needs to finalize the token after receiving
-/// the server's response. Keep these secure until deleted.
-#[derive(Debug, Clone, Zeroize)]
+/// the server's response. Automatically zeroed on drop for security.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct GenericTokenContext<B: AthmBackend> {
     pub r: B::Scalar,
     pub tc: B::Scalar,
+}
+
+impl<B: AthmBackend> core::fmt::Debug for GenericTokenContext<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GenericTokenContext").finish_non_exhaustive()
+    }
 }
 
 /// Token context using the default backend.
@@ -650,7 +663,7 @@ impl TokenResponse {
 /// The unblinded token clients present for authentication.
 /// Contains hidden metadata only the server can recover.
 /// Automatically zeroed on drop for security.
-#[derive(Debug, Clone, Zeroize)]
+#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
 pub struct GenericToken<B: AthmBackend> {
     pub t: B::Scalar,
     pub big_p: B::Point,
@@ -732,7 +745,7 @@ impl<B: AthmBackend> GenericParams<B> {
     /// Create new protocol parameters (generic over backend).
     pub fn new_generic(n_buckets: u8, deployment_id: Vec<u8>) -> Result<Self, &'static str> {
         if n_buckets == 0 {
-            return Err("Number of buckets must be greater than 0");
+            return Err(INVALID_N_BUCKETS);
         }
         if deployment_id.len() > 255 {
             return Err("Deployment ID must be less than 256 bytes");
@@ -770,6 +783,9 @@ impl<B: AthmBackend> GenericParams<B> {
             return Err(INPUT_TOO_SHORT);
         }
         let (n_buckets, input) = (input[0], &input[1..]);
+        if n_buckets == 0 {
+            return Err(INVALID_N_BUCKETS);
+        }
         let (big_g, input) = B::decode_point(input);
         let (big_h, input) = B::decode_point(input);
         let is_some = big_g.is_some() & big_h.is_some();
@@ -1097,6 +1113,11 @@ pub fn verify_issuance_proof_generic<B: AthmBackend>(
     params: &GenericParams<B>,
 ) -> bool {
     let proof = &response.issuance_proof;
+    if proof.a_vec.len() != params.n_buckets as usize
+        || proof.e_vec.len() != params.n_buckets as usize
+    {
+        return false;
+    }
     let big_u = &response.big_u;
     let big_v = &response.big_v;
     let ts = &response.ts;
@@ -1280,6 +1301,29 @@ mod tests {
     }
 
     #[test]
+    fn test_params_decode_rejects_zero_buckets() {
+        let params = gen_test_params();
+        let mut buf = vec![];
+        params.encode(&mut buf);
+        buf[0] = 0;
+        let result = Params::decode(&buf);
+        assert_eq!(result.err(), Some(INVALID_N_BUCKETS));
+    }
+
+    #[test]
+    fn test_oversize_dst_deployment_id_end_to_end() {
+        for dep_len in [211usize, 255usize] {
+            let deployment_id = vec![b'x'; dep_len];
+            let params = Params::new(DEFAULT_N_BUCKETS, deployment_id).unwrap();
+            let (sk, pk, pk_proof) = key_gen(&params);
+            let (ctx, req) = token_request(&pk, &pk_proof, &params).unwrap();
+            let resp = token_response(&sk, &pk, &req, 2, &params).unwrap();
+            let token = finalize_token(&ctx, &pk, &req, &resp, &params).unwrap();
+            assert_eq!(verify_token(&sk, &token, &params).unwrap(), 2);
+        }
+    }
+
+    #[test]
     fn test_params_deserialization_fails_when_deployment_id_too_short() {
         let mut params = gen_test_params();
         params.deployment_id = b"a".to_vec();
@@ -1304,6 +1348,51 @@ mod tests {
         assert!(!test_point_is_identity(&public_key.big_z));
         assert!(!test_point_is_identity(&public_key.big_c_x));
         assert!(!test_point_is_identity(&public_key.big_c_y));
+    }
+
+    #[test]
+    fn test_secret_types_zeroize_on_drop_and_redact_debug() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<PrivateKey>();
+        assert_zeroize_on_drop::<TokenContext>();
+        assert_zeroize_on_drop::<Token>();
+
+        let params = gen_test_params();
+        let (sk, pk, proof) = key_gen(&params);
+        assert_eq!(format!("{sk:?}"), "GenericPrivateKey { .. }");
+
+        let (ctx, req) = token_request(&pk, &proof, &params).unwrap();
+        assert_eq!(format!("{ctx:?}"), "GenericTokenContext { .. }");
+
+        let resp = token_response(&sk, &pk, &req, 1, &params).unwrap();
+        let mut tok = finalize_token(&ctx, &pk, &req, &resp, &params).unwrap();
+
+        // Observe `Drop`-triggered zeroization directly on the all-`Copy`-scalar structs
+        // (`PrivateKey` and `TokenContext`). `ZeroizeOnDrop::drop` writes valid `scalar_zero()`
+        // values into every field without invalidating any heap pointers.
+        let mut sk = core::mem::ManuallyDrop::new(sk);
+        // SAFETY: `sk` is live, aligned, and wrapped in `ManuallyDrop` so it is dropped once here;
+        // every field is a `Copy` `Scalar` left in a valid zeroed state after `ZeroizeOnDrop::drop`.
+        unsafe { core::ptr::drop_in_place(&mut *sk) };
+        assert!(test_scalar_is_zero(&sk.x));
+        assert!(test_scalar_is_zero(&sk.y));
+        assert!(test_scalar_is_zero(&sk.z));
+        assert!(test_scalar_is_zero(&sk.r_x));
+        assert!(test_scalar_is_zero(&sk.r_y));
+
+        let mut ctx = core::mem::ManuallyDrop::new(ctx);
+        // SAFETY: `ctx` is live, aligned, and wrapped in `ManuallyDrop` so it is dropped once here;
+        // every field is a `Copy` `Scalar` left in a valid zeroed state after `ZeroizeOnDrop::drop`.
+        unsafe { core::ptr::drop_in_place(&mut *ctx) };
+        assert!(test_scalar_is_zero(&ctx.r));
+        assert!(test_scalar_is_zero(&ctx.tc));
+
+        // `Token` owns `B::Point` (which frees an `EC_POINT` on drop under BoringSSL), so test
+        // `Zeroize` directly without reading after drop.
+        tok.zeroize();
+        assert!(test_scalar_is_zero(&tok.t));
+        assert!(test_point_is_identity(&tok.big_p));
+        assert!(test_point_is_identity(&tok.big_q));
     }
 
     #[test]
@@ -1469,6 +1558,42 @@ mod tests {
             &tampered_response2,
             &params
         ));
+
+        // Mismatched n_buckets (proof vectors shorter or longer than params.n_buckets) must
+        // return false rather than panicking on out-of-bounds indexing.
+        let larger_params = Params::new(DEFAULT_N_BUCKETS + 2, TEST_DEPLOYMENT_ID.into()).unwrap();
+        assert!(!verify_issuance_proof(
+            &server_public_key,
+            &token_req.big_t,
+            &response,
+            &larger_params
+        ));
+
+        let smaller_params = Params::new(DEFAULT_N_BUCKETS - 1, TEST_DEPLOYMENT_ID.into()).unwrap();
+        assert!(!verify_issuance_proof(
+            &server_public_key,
+            &token_req.big_t,
+            &response,
+            &smaller_params
+        ));
+
+        let mut short_a = response.clone();
+        short_a.issuance_proof.a_vec.pop();
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &short_a, &params));
+
+        let mut short_e = response.clone();
+        short_e.issuance_proof.e_vec.pop();
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &short_e, &params));
+
+        // Over-long vectors under the same `params` (pushing `0` onto `e_vec` leaves the
+        // challenge sum unchanged, so only the explicit length guard rejects the proof).
+        let mut long_a = response.clone();
+        long_a.issuance_proof.a_vec.push(test_scalar_one());
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &long_a, &params));
+
+        let mut long_e = response.clone();
+        long_e.issuance_proof.e_vec.push(test_scalar_zero());
+        assert!(!verify_issuance_proof(&server_public_key, &token_req.big_t, &long_e, &params));
     }
 
     #[test]
@@ -1656,19 +1781,17 @@ mod tests {
 
         // Negated P
         let mut tampered = token.clone();
-        tampered.big_p = -tampered.big_p;
+        tampered.big_p = -tampered.big_p.clone();
         assert!(bool::from(verify_token(&server_private_key, &tampered, &params).is_none()));
 
         // Negated Q
         let mut tampered = token.clone();
-        tampered.big_q = -tampered.big_q;
+        tampered.big_q = -tampered.big_q.clone();
         assert!(bool::from(verify_token(&server_private_key, &tampered, &params).is_none()));
 
         // Test 3: Swapped P and Q
         let mut tampered = token.clone();
-        let temp = tampered.big_p;
-        tampered.big_p = tampered.big_q;
-        tampered.big_q = temp;
+        core::mem::swap(&mut tampered.big_p, &mut tampered.big_q);
         assert!(bool::from(verify_token(&server_private_key, &tampered, &params).is_none()));
 
         // Test 4: Using generator as P or Q
