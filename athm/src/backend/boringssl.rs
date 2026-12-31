@@ -991,7 +991,7 @@ impl Sha256 {
     }
 }
 
-/// expand_message_xmd using SHA-256, per RFC 9380 §5.3.1.
+/// expand_message_xmd using SHA-256, per RFC 9380 §5.3.1 (and §5.3.3 for DST > 255 bytes).
 fn expand_message_xmd_sha256(
     msg: &[u8],
     dst: &[u8],
@@ -999,12 +999,28 @@ fn expand_message_xmd_sha256(
 ) -> Result<Vec<u8>, &'static str> {
     let b_in_bytes = 32usize; // SHA-256 output length
     let s_in_bytes = 64usize; // SHA-256 block length
-    let ell = (len_in_bytes + b_in_bytes - 1) / b_in_bytes;
-    if ell > 255 || len_in_bytes > 65535 || dst.len() > 255 {
+    if len_in_bytes == 0 || dst.is_empty() {
+        return Err("expand_message_xmd: invalid parameters");
+    }
+    let ell = len_in_bytes.div_ceil(b_in_bytes);
+    if ell > 255 {
         return Err("expand_message_xmd: invalid parameters");
     }
 
-    let dst_prime: Vec<u8> = dst.iter().copied().chain(std::iter::once(dst.len() as u8)).collect();
+    // RFC 9380 §5.3.3: hash DSTs longer than 255 bytes with "H2C-OVERSIZE-DST-".
+    let hashed_dst: [u8; 32];
+    let effective_dst: &[u8] = if dst.len() > 255 {
+        let mut h = Sha256::new();
+        h.update(b"H2C-OVERSIZE-DST-");
+        h.update(dst);
+        hashed_dst = h.finalize();
+        &hashed_dst
+    } else {
+        dst
+    };
+
+    let dst_prime: Vec<u8> =
+        effective_dst.iter().copied().chain(std::iter::once(effective_dst.len() as u8)).collect();
     let z_pad = vec![0u8; s_in_bytes];
     let l_i_b_str = (len_in_bytes as u16).to_be_bytes();
 
@@ -1353,6 +1369,42 @@ mod tests {
         // Deterministic
         let s2 = hash_to_scalar(&[b"test"], &[b"DST"]).unwrap();
         assert!(bool::from(s.ct_eq(&s2)));
+    }
+
+    #[test]
+    fn test_expand_message_xmd_boundaries_and_oversize_dst() {
+        assert!(expand_message_xmd_sha256(b"msg", b"", 48).is_err());
+        assert!(expand_message_xmd_sha256(b"msg", b"DST", 0).is_err());
+        assert_eq!(expand_message_xmd_sha256(b"msg", b"DST", 8160).unwrap().len(), 8160);
+        assert!(expand_message_xmd_sha256(b"msg", b"DST", 8161).is_err());
+        assert!(expand_message_xmd_sha256(b"msg", b"DST", usize::MAX).is_err());
+
+        // 255 bytes is the maximum unhashed DST length.
+        let dst_255 = vec![b'a'; 255];
+        assert_eq!(expand_message_xmd_sha256(b"msg", &dst_255, 48).unwrap().len(), 48);
+
+        // RFC 9380 Appendix K.1 long-DST expand_message_xmd (SHA-256) known-answer vectors.
+        const LONG_DST: &[u8] = b"QUUX-V01-CS02-with-expander-SHA256-128-long-DST-1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111";
+        assert_eq!(
+            expand_message_xmd_sha256(b"", LONG_DST, 32).unwrap(),
+            hex!("e8dc0c8b686b7ef2074086fbdd2f30e3f8bfbd3bdf177f73f04b97ce618a3ed3"),
+        );
+        assert_eq!(
+            expand_message_xmd_sha256(b"abc", LONG_DST, 32).unwrap(),
+            hex!("52dbf4f36cf560fca57dedec2ad924ee9c266341d8f3d6afe5171733b16bbb12"),
+        );
+        assert_eq!(
+            expand_message_xmd_sha256(b"abc", LONG_DST, 128).unwrap(),
+            hex!(
+                "1a30a5e36fbdb87077552b9d18b9f0aee16e80181d5b951d0471d55b66684914"
+                "aef87dbb3626eaabf5ded8cd0686567e503853e5c84c259ba0efc37f71c839da"
+                "2129fe81afdaec7fbdc0ccd4c794727a17c0d20ff0ea55e1389d6982d1241cb8"
+                "d165762dbc39fb0cee4474d2cbbd468a835ae5b2f20e4f959f56ab24cd6fe267"
+            ),
+        );
+
+        let dst_302 = vec![b'c'; 302];
+        assert!(hash_to_scalar(&[b"msg"], &[&dst_302]).is_ok());
     }
 
     #[test]
